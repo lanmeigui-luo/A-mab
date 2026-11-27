@@ -3193,22 +3193,33 @@ function runSettleFieldsAssertion() {
   {
     const V2_DATE = '2026-11-04';
     // 与 migrateWinRateRecord 同构的判定逻辑（YYYY-MM-DD 字典序 == 日期序）
+    // 2026-11-27 二次修复：v1-legacy 也纳入可疑范围（旧逻辑已误标大量新记录）
     function migrateVerdict(date: string, status: string, ruleVersion: string | null) {
-      if (status !== 'closed' || ruleVersion != null) return 'unchanged';
-      return date >= V2_DATE ? 'v2-t1-fix' : 'v1-legacy';
+      if (status !== 'closed') return 'unchanged';
+      const suspect = ruleVersion == null || ruleVersion === 'v1-legacy';
+      if (suspect && date >= V2_DATE) return 'v2-t1-fix';
+      if (ruleVersion == null) return 'v1-legacy';
+      return 'unchanged';
     }
     check(migrateVerdict('2026-11-26', 'closed', null) === 'v2-t1-fix', '11-26 closed 且版本缺失 → 洗白 v2（截图汇洲/华升）');
     check(migrateVerdict('2026-11-25', 'closed', null) === 'v2-t1-fix', '11-25 closed 且版本缺失 → 洗白 v2（截图伊利）');
     check(migrateVerdict('2026-11-04', 'closed', null) === 'v2-t1-fix', '上线日当天 → 洗白 v2（边界含等号）');
-    check(migrateVerdict('2026-11-03', 'closed', null) === 'v1-legacy', '11-03 closed 且版本缺失 → 真 v1 记录，保持旧标签');
+    // ★ 用户实测漏洞：上次加载已被旧逻辑打成 v1-legacy 的记录，必须也能洗白
+    check(migrateVerdict('2026-11-26', 'closed', 'v1-legacy') === 'v2-t1-fix', '11-26 已被误标 v1-legacy → 也能洗白 v2（实测漏洞）');
+    check(migrateVerdict('2026-11-25', 'closed', 'v1-legacy') === 'v2-t1-fix', '11-25 v1-legacy → 洗白 v2（伊利股份）');
+    check(migrateVerdict('2026-11-04', 'closed', 'v1-legacy') === 'v2-t1-fix', '上线日当天 v1-legacy → 洗白 v2（边界）');
+    check(migrateVerdict('2026-11-03', 'closed', 'v1-legacy') === 'unchanged', '上线日前的 v1-legacy → 真 v1，保持不动');
+    check(migrateVerdict('2026-11-03', 'closed', null) === 'v1-legacy', '11-03 closed 且版本缺失 → 真 v1 记录，打旧标签');
     check(migrateVerdict('2026-01-01', 'closed', null) === 'v1-legacy', '上线日前更早 → v1-legacy');
-    check(migrateVerdict('2026-11-26', 'closed', 'v2-t1-fix') === 'unchanged', '已有版本号 → 不动');
+    check(migrateVerdict('2026-11-26', 'closed', 'v2-t1-fix') === 'unchanged', '已是 v2 → 不动');
+    check(migrateVerdict('2026-11-26', 'closed', 'other-version') === 'unchanged', '其它有效版本 → 不动');
     check(migrateVerdict('2026-11-26', 'open', null) === 'unchanged', '仍持仓 open → 不动');
 
     const store = fs.readFileSync('src/hooks/useWinRateStore.ts', 'utf8');
     check(store.includes("const V2_RULE_EFFECTIVE_DATE = '2026-11-04'"), '存量迁移定义了 v2 上线日常量');
+    check(store.includes("rv == null || rv === 'v1-legacy'"), '洗白条件放宽到含 v1-legacy（实测漏洞修复）');
     check(store.includes('next.date >= V2_RULE_EFFECTIVE_DATE'), '存量迁移按记录日期分流');
-    const whitelist = store.slice(store.indexOf('if (next.date >= V2_RULE_EFFECTIVE_DATE)'), store.indexOf('// 上线日前'));
+    const whitelist = store.slice(store.indexOf('if (suspect && next.date >= V2_RULE_EFFECTIVE_DATE)'), store.indexOf('// 上线日前'));
     check(whitelist.includes("ruleVersion: 'v2-t1-fix'"), '洗白分支补 v2 版本号');
     check(whitelist.includes('excludedFromStats: false'), '洗白分支恢复计入分母');
     check(whitelist.includes('invalidReason: undefined'), '洗白分支清空错误失效原因');
