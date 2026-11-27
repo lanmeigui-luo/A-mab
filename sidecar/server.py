@@ -179,6 +179,14 @@ def kline_min(code, period="5", adjust="qfq", limit=320):
     if not code:
         return fail("缺少 code 参数", t0)
 
+    # 【2026-11-27 修复】统一剥掉市场前缀：ak.stock_zh_a_hist_min_em 只认 6 位纯数字代码，
+    # 传 sh600887 / sz002122 这类 fullCode 会让东财返回 None → 'NoneType' object is not subscriptable，
+    # 6 次重试全废（非间歇性失败，而是代码格式错误）。图表页 K 线分钟拉取传的是 fullCode，故必现。
+    code = str(code).strip()
+    if code[:2].lower() in ("sh", "sz", "bj"):
+        code = code[2:]
+    code = code[-6:]
+
     # 东财分钟线在本机是**间歇性可达**：同一时刻 15/60 分钟成功、1/5/30 失败，
     # 走代理与直连都可能出现 RemoteDisconnected。
     # 对策：重试 6 次并在「系统代理 / 直连」之间交替，实测可显著提高成功率。

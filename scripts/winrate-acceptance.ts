@@ -3000,6 +3000,7 @@ async function main() {
   runNavAssertion();
   runBackfillAssertion();
   runPlanOverlayAssertion();
+  runSettleFieldsAssertion();
 
   console.log(`\n──────── 结果 ────────`);
   console.log(`通过 ${passed} / ${passed + failed}`);
@@ -3168,5 +3169,59 @@ function runPlanOverlayAssertion() {
     check(drawn?.stop === 6.29 && drawn?.target1 === 6.78, '实测案例：点开战法线画的是 6.29/6.78 历史价');
     const groups = buildSignalGroups(p, rec.strategyName, null);
     check(groups.length === 1 && groups[0].label === '记录战法：低吸回踩', '实测案例：战法信号区显示历史记录组');
+  }
+}
+
+// ───────── 结算写回三字段 + 存量迁移日期分支（2026-11-27 连环 bug） ─────────
+function runSettleFieldsAssertion() {
+  section('结算写回三字段 + 存量迁移洗白');
+
+  // —— 用例 A：settleOpenRecords 的 updateTrade patch 必须带三字段 ——
+  {
+    const src = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+    const patch = src.slice(src.indexOf('const ok = updateTrade(rec.id, {'), src.indexOf('if (ok.ok) result.settled++'));
+    check(patch.includes('ruleVersion: trade.ruleVersion'), '结算 patch 写回 ruleVersion');
+    check(patch.includes('excludedFromStats: trade.excludedFromStats'), '结算 patch 写回 excludedFromStats');
+    check(patch.includes('invalidReason: trade.invalidReason'), '结算 patch 写回 invalidReason');
+    // simulateTrade 确实产出了 ruleVersion（否则写回的是 undefined）
+    const sim = fs.readFileSync('src/lib/winrate-sim.ts', 'utf8');
+    check(sim.includes('trade.ruleVersion = TRADE_RULE_VERSION'), 'simulateTrade 产出 ruleVersion');
+    check(sim.includes('trade.excludedFromStats = excluded'), 'simulateTrade 产出 excludedFromStats');
+  }
+
+  // —— 用例 B：存量迁移日期分支（纯函数行为测试 + 源码静态断言）——
+  {
+    const V2_DATE = '2026-11-04';
+    // 与 migrateWinRateRecord 同构的判定逻辑（YYYY-MM-DD 字典序 == 日期序）
+    function migrateVerdict(date: string, status: string, ruleVersion: string | null) {
+      if (status !== 'closed' || ruleVersion != null) return 'unchanged';
+      return date >= V2_DATE ? 'v2-t1-fix' : 'v1-legacy';
+    }
+    check(migrateVerdict('2026-11-26', 'closed', null) === 'v2-t1-fix', '11-26 closed 且版本缺失 → 洗白 v2（截图汇洲/华升）');
+    check(migrateVerdict('2026-11-25', 'closed', null) === 'v2-t1-fix', '11-25 closed 且版本缺失 → 洗白 v2（截图伊利）');
+    check(migrateVerdict('2026-11-04', 'closed', null) === 'v2-t1-fix', '上线日当天 → 洗白 v2（边界含等号）');
+    check(migrateVerdict('2026-11-03', 'closed', null) === 'v1-legacy', '11-03 closed 且版本缺失 → 真 v1 记录，保持旧标签');
+    check(migrateVerdict('2026-01-01', 'closed', null) === 'v1-legacy', '上线日前更早 → v1-legacy');
+    check(migrateVerdict('2026-11-26', 'closed', 'v2-t1-fix') === 'unchanged', '已有版本号 → 不动');
+    check(migrateVerdict('2026-11-26', 'open', null) === 'unchanged', '仍持仓 open → 不动');
+
+    const store = fs.readFileSync('src/hooks/useWinRateStore.ts', 'utf8');
+    check(store.includes("const V2_RULE_EFFECTIVE_DATE = '2026-11-04'"), '存量迁移定义了 v2 上线日常量');
+    check(store.includes('next.date >= V2_RULE_EFFECTIVE_DATE'), '存量迁移按记录日期分流');
+    const whitelist = store.slice(store.indexOf('if (next.date >= V2_RULE_EFFECTIVE_DATE)'), store.indexOf('// 上线日前'));
+    check(whitelist.includes("ruleVersion: 'v2-t1-fix'"), '洗白分支补 v2 版本号');
+    check(whitelist.includes('excludedFromStats: false'), '洗白分支恢复计入分母');
+    check(whitelist.includes('invalidReason: undefined'), '洗白分支清空错误失效原因');
+    const legacy = store.slice(store.indexOf('// 上线日前'), store.indexOf('// 【存量清理】'));
+    check(legacy.includes("ruleVersion: 'v1-legacy'") && legacy.includes('excludedFromStats: true'), '旧分支对真 v1 记录保持原语义');
+  }
+
+  // —— 用例 C：sidecar kline_min 剥市场前缀 ——
+  {
+    const py = fs.readFileSync('sidecar/server.py', 'utf8');
+    const fn = py.slice(py.indexOf('def kline_min('), py.indexOf('def board_cons('));
+    check(fn.includes('code[:2].lower() in ("sh", "sz", "bj")'), 'kline_min 识别 sh/sz/bj 前缀');
+    check(fn.includes('code = code[2:]'), 'kline_min 剥掉前缀');
+    check(fn.indexOf('code = str(code).strip()') < fn.indexOf('ak.stock_zh_a_hist_min_em(symbol=code'), '剥前缀发生在调用 AkShare 之前');
   }
 }

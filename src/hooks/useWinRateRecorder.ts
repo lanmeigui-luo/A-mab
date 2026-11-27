@@ -635,6 +635,12 @@ export function useWinRateRecorder() {
           sellReason: trade.sellReason,
           status: trade.status,
           anomalies: trade.anomalies,
+          // 【2026-11-27 连环 bug 修复】simulateTrade 已算出这三项，写回必须一并带上。
+          // 旧实现漏写 → closed 记录 trade.ruleVersion 仍为 null → 下次加载被 migrateWinRateRecord
+          // 误判成 v1-legacy（历史规则）+ excludedFromStats=true（假的日K/分钟线歧义）。
+          ruleVersion: trade.ruleVersion,
+          excludedFromStats: trade.excludedFromStats,
+          invalidReason: trade.invalidReason,
           // 【2026-11-18 事故修复】simulateTrade 重算时已把盘中「未成交」软标记清成 null，
           // 必须一并写回；否则 status/sellPrice 是已平仓、软标记却残留，表格会显示缝合怪。
           intradayEntryResolved: trade.intradayEntryResolved,

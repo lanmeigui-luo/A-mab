@@ -55,9 +55,20 @@ function getStorageOkSnapshot(): boolean {
 }
 
 /**
+ * v2-t1-fix 规则上线日（YYYY-MM-DD）：此日及以后生成的记录不可能是 v1 遗留。
+ * 2026-11-27 连环 bug：结算写回漏 ruleVersion/excludedFromStats，导致新记录 closed 后
+ * ruleVersion 仍为 null，被本迁移误判成 v1-legacy + 假的「日K/分钟线歧义」。
+ * 修法：按记录日期分流——≥ 上线日且 ruleVersion 缺失 = 写回 bug 的受害者，洗白回 v2；
+ *       上线日前的才是真 v1 记录，保持原迁移语义。
+ */
+const V2_RULE_EFFECTIVE_DATE = '2026-11-04';
+
+/**
  * 旧记录迁移：v1 时代已平仓记录的目标价成交口径有误（目标价被当固定成交价、忽略开盘跳空），
  * 标 v1-legacy 并从胜率分母排除（不修改成交价，仅置 excludedFromStats=true，仍可在明细表查看）。
  * 新规则（v2-t1-fix）或仍持仓（open）的记录不受影响。
+ * 2026-11-27 起：日期 ≥ V2_RULE_EFFECTIVE_DATE 的 closed 记录若 ruleVersion 缺失，
+ * 判为「结算写回漏字段」的历史 bug 受害记录，洗白为 v2 并恢复计入分母，不再误标 v1-legacy。
  */
 function migrateWinRateRecord(r: WinRateRecord): WinRateRecord {
   const next: WinRateRecord = {
@@ -66,12 +77,23 @@ function migrateWinRateRecord(r: WinRateRecord): WinRateRecord {
     scoreFactors: r.scoreFactors ?? null,
   };
   if (next.trade?.status === 'closed' && next.trade.ruleVersion == null) {
-    next.trade = {
-      ...next.trade,
-      ruleVersion: 'v1-legacy',
-      invalidReason: '目标价成交口径错误（旧规则，已排除）',
-      excludedFromStats: true,
-    };
+    if (next.date >= V2_RULE_EFFECTIVE_DATE) {
+      // 新规则已上线：ruleVersion 缺失是写回漏字段的 bug，不是 v1 记录 → 洗白
+      next.trade = {
+        ...next.trade,
+        ruleVersion: 'v2-t1-fix',
+        excludedFromStats: false,
+        invalidReason: undefined,
+      };
+    } else {
+      // 上线日前：真 v1 遗留记录，保持原迁移语义
+      next.trade = {
+        ...next.trade,
+        ruleVersion: 'v1-legacy',
+        invalidReason: '目标价成交口径错误（旧规则，已排除）',
+        excludedFromStats: true,
+      };
+    }
   }
   // 【存量清理】历史脏数据：有 sellDate/sellPrice 却残留 unfilled 软标记 → 加载时洗掉，
   // 保证「已平仓」记录不会在表格里显示「未成交（待复核）」。
