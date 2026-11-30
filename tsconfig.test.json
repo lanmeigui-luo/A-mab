@@ -40,6 +40,7 @@
     "src/lib/plan-overlay.ts",
     "src/domain/nav-context.ts",
     "src/lib/winrate-backfill.ts",
+    "src/components/charts/chartUtils.ts",
     "scripts/winrate-acceptance.ts"
   ]
 }

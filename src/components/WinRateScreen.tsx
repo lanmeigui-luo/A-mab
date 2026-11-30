@@ -117,6 +117,8 @@ function WinRateScreenInner({
   const enabledIds = useMemo(() => enabled.map((c) => c.strategyId), [enabled]);
   const [selected, setSelected] = useState<string[]>(enabledIds);
   const [timeRange, setTimeRange] = useState<TimeRange>('1m');
+  // 收益曲线默认只画累计收益前 5，点「显示全部战法」后展示所有产生过交易的战法
+  const [showAllStrategies, setShowAllStrategies] = useState(false);
   const [holdBucket, setHoldBucket] = useState<string>('');
   // 默认展示全部来源：收盘快照补拉的记录是 priceSource='close'，
   // 旧默认值 'intraday_late' 会让这些记录在明细表里完全不可见（口径隔离提示见概览卡）。
@@ -168,6 +170,18 @@ function WinRateScreenInner({
         excludeAnomaly: true,
       }),
     [records, selected, timeRange, src],
+  );
+
+  // 收益曲线严格按 sellDate 与 timeRange 联动：这里只按战法/来源过滤，不按记录日过滤，
+  // 日期窗口交给 computeEquitySeries 用 sellDate 判定（其余两张图仍用 chartRecords）。
+  const equityRecords = useMemo(
+    () =>
+      filterWinRateRecords(records, {
+        strategyIds: selected,
+        priceSource: src,
+        excludeAnomaly: true,
+      }),
+    [records, selected, src],
   );
 
   const toggleStrategy = (id: string) =>
@@ -401,8 +415,21 @@ function WinRateScreenInner({
             <div className="panel-head">
               <h2>收益曲线（累计收益率，多战法对比）</h2>
               <span className="muted">按战法固定配色；「全部」口径下每战法分盘中尾盘/收盘两条线（实线/虚线）</span>
+              <button
+                type="button"
+                className={`wr-chart-toggle ${showAllStrategies ? 'on' : ''}`}
+                onClick={() => setShowAllStrategies((v) => !v)}
+                title={showAllStrategies ? '恢复仅显示累计收益前 5 的战法' : '显示所有产生过交易记录的战法'}
+              >
+                {showAllStrategies ? '仅前5' : '显示全部战法'}
+              </button>
             </div>
-            <EquityCurveChart records={chartRecords} priceSourceFilter={src} />
+            <EquityCurveChart
+              records={equityRecords}
+              priceSourceFilter={src}
+              timeRange={timeRange}
+              showAll={showAllStrategies}
+            />
           </div>
 
           <div className="panel">

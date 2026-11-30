@@ -72,6 +72,11 @@ import { normalizeTradePlanHierarchy } from '../src/lib/plan-normalize';
 import type { WinRateRecord, TradeRecord, SellReason, WinRateAnomaly } from '../src/domain/winrate';
 import type { KlineRow } from '../src/domain/types';
 import {
+  computeEquitySeries,
+  equityRangeStart,
+  enumerateDates,
+} from '../src/components/charts/chartUtils';
+import {
   resolveAmbiguities,
   selectPeriod,
   tradingDaysBetween,
@@ -3245,6 +3250,7 @@ async function main() {
   runSettleFieldsAssertion();
   runImportSafeAssertion();
   runBackfillSettleAssertion();
+  runEquityCurveAssertion();
 
   console.log(`\n──────── 结果 ────────`);
   console.log(`通过 ${passed} / ${passed + failed}`);
@@ -3592,5 +3598,116 @@ function runBackfillSettleAssertion() {
       src.includes("getLiveRecords().filter((r) => r.trade.status === 'open')"),
       '结算只处理 open，no_signal(empty) 不会被误结算',
     );
+  }
+}
+
+function runEquityCurveAssertion() {
+  section('收益曲线：显示全部开关 / 时间范围联动 / 断档平线 / 统一时间轴');
+
+  const TODAY = '2026-11-27';
+  const eqClosed = (
+    strategyId: string,
+    strategyName: string,
+    sellDate: string,
+    returnPct: number,
+    priceSource: 'intraday_late' | 'close' = 'intraday_late',
+  ): WinRateRecord => {
+    const r = makeRec({ date: sellDate, strategyId, strategyName });
+    r.priceSource = priceSource;
+    r.trade = {
+      ...r.trade,
+      status: 'closed',
+      sellDate,
+      sellPrice: 10,
+      returnPct,
+      anomalies: [],
+    };
+    return r;
+  };
+
+  // 9 个窗口内战法 + 1 个窗口外（10-20 平仓，近1月应剔除）
+  const records: WinRateRecord[] = [
+    eqClosed('strategy-a', '战法A', '2026-11-01', 2),
+    eqClosed('strategy-a', '战法A', '2026-11-10', 3), // A 断档 11-02~11-09
+    eqClosed('strategy-b', '战法B', '2026-11-05', 5),
+    eqClosed('strategy-c', '战法C', '2026-11-15', 4),
+    eqClosed('strategy-d', '战法D', '2026-11-20', 1),
+    eqClosed('strategy-e', '战法E', '2026-11-21', 0.5),
+    eqClosed('strategy-f', '战法F', '2026-11-22', 6),
+    eqClosed('strategy-g', '战法G', '2026-11-23', -1),
+    eqClosed('strategy-h', '战法H', '2026-11-24', 7),
+    eqClosed('strategy-i', '战法I', '2026-11-25', 2),
+    eqClosed('strategy-old', '老战法', '2026-10-20', 99),
+  ];
+
+  // —— 用例 A：时间范围严格按 sellDate 过滤 ——
+  {
+    const r1m = computeEquitySeries(records, 'all', { timeRange: '1m', today: TODAY });
+    check(r1m.totalSeries === 9, '近1月只保留 sellDate ≥ 10-28 的 9 个战法（窗口外 10-20 被剔除）');
+    check(r1m.minDate === '2026-11-01', 'minDate 为过滤后最早 sellDate');
+    check(r1m.maxDate === '2026-11-25', 'maxDate 为过滤后最晚 sellDate');
+    const rAll = computeEquitySeries(records, 'all', { timeRange: 'all', today: TODAY });
+    check(rAll.totalSeries === 10, '全部范围包含窗口外记录');
+    check(rAll.minDate === '2026-10-20', '全部范围 minDate 为 10-20');
+  }
+
+  // —— 用例 B：默认 top5 / showAll 全量 / 降序 ——
+  {
+    const r1m = computeEquitySeries(records, 'all', { timeRange: '1m', today: TODAY });
+    check(r1m.series.length === 5, '默认仅显示累计收益前 5');
+    check(r1m.truncated === true, '超过 5 条时 truncated=true');
+    check(
+      r1m.series.every((s, i) => i === 0 || r1m.series[i - 1].finalReturn >= s.finalReturn),
+      '系列按末点累计收益降序',
+    );
+    const rShow = computeEquitySeries(records, 'all', {
+      timeRange: '1m',
+      today: TODAY,
+      showAll: true,
+    });
+    check(rShow.series.length === 9, 'showAll 显示全部 9 个战法');
+    check(rShow.truncated === false, 'showAll 时无截断标记');
+  }
+
+  // —— 用例 C：断档平线（无交易日用前一日累计收益顺延） ——
+  {
+    const rShow = computeEquitySeries(records, 'all', {
+      timeRange: '1m',
+      today: TODAY,
+      showAll: true,
+    });
+    const a = rShow.series.find((s) => s.strategyId === 'strategy-a')!;
+    check(a.points.length === 25, '11-01~11-25 共 25 个连续日历日');
+    const gap = a.points.find((p) => p.date === '2026-11-05')!;
+    check(gap.synthetic === true, '无交易日标记为补平点');
+    check(gap.cumulativeReturnPct === 2, '断档日沿用前一日累计收益（平线不断开）');
+    const tradeDay = a.points.find((p) => p.date === '2026-11-10')!;
+    check(tradeDay.synthetic !== true, '真实交易日不是补平点');
+    check(tradeDay.cumulativeReturnPct === 5, '11-10 累计收益 = 2 + 3');
+    check(a.points[0].date === '2026-11-01', '首点为过滤后 minDate');
+    check(a.points[a.points.length - 1].date === '2026-11-25', '末点为过滤后 maxDate');
+  }
+
+  // —— 用例 D：时间工具函数 ——
+  {
+    check(
+      enumerateDates('2026-11-01', '2026-11-03').join(',') ===
+        '2026-11-01,2026-11-02,2026-11-03',
+      '日历日枚举连续且含端点',
+    );
+    check(equityRangeStart('1m', TODAY) === '2026-10-28', '近1月起始日计算正确');
+    check(equityRangeStart('all', TODAY) === null, '全部范围无起始日');
+  }
+
+  // —— 用例 E：静态接线（防回归） ——
+  {
+    const scr = fs.readFileSync('src/components/WinRateScreen.tsx', 'utf8');
+    check(scr.includes('showAllStrategies'), 'WinRateScreen 有 showAllStrategies 状态');
+    check(scr.includes('显示全部战法'), '收益曲线面板有「显示全部战法」按钮');
+    check(scr.includes('timeRange={timeRange}'), 'timeRange 已传入图表');
+    check(scr.includes('showAll={showAllStrategies}'), 'showAll 已传入图表');
+    const chart = fs.readFileSync('src/components/charts/EquityCurveChart.tsx', 'utf8');
+    check(chart.includes('((d - minMs) / (maxMs - minMs)) * plotW'), 'X 轴按真实日期比例映射');
+    check(chart.includes('!p.synthetic'), '补平点不画 hover 圆点');
   }
 }

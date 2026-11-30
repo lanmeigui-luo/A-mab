@@ -5,7 +5,8 @@
  * 规则（硬性）：
  *  - 单一来源：每战法 1 条折线（按战法固定配色）。
  *  - 'all'：每战法×来源 2 条线（intraday_late 实线 / close 虚线），不混算。
- *  - 最多 5 条；超过 5 条按末点累计收益降序取前 5，图例注明「仅显示前5」。
+ *  - 默认最多 5 条（按末点累计收益降序），showAll=true 显示全部；图例注明截断状态。
+ *  - X 轴基于筛选后数据的 minDate~maxDate 真实日期比例；无交易日用前值补平线，不断开。
  *  - 空数据：显示「暂无数据」，不画坐标系、不崩。
  *  - 单点：画一个圆点 + 一条水平参考线，不崩。
  *  - 0 参考线始终存在。
@@ -16,22 +17,30 @@ import { useMemo } from 'react';
 import type { WinRateRecord } from '../../domain/winrate';
 import {
   computeEquitySeries,
+  formatLocalDate,
   type SrcFilter,
+  type EquityTimeRange,
 } from './chartUtils';
 
 interface Props {
   records: WinRateRecord[];
   priceSourceFilter: SrcFilter;
+  /** 与顶部筛选器联动：按 sellDate 严格过滤曲线 */
+  timeRange?: EquityTimeRange | null;
+  /** true = 显示全部战法；默认仅累计收益前 5 */
+  showAll?: boolean;
+  /** 基准日 YYYY-MM-DD（便于离线验收固定时间窗口） */
+  today?: string;
 }
 
 const W = 760;
 const H = 320;
 const M = { left: 50, right: 18, top: 18, bottom: 42 };
 
-export function EquityCurveChart({ records, priceSourceFilter }: Props) {
-  const series = useMemo(
-    () => computeEquitySeries(records, priceSourceFilter),
-    [records, priceSourceFilter],
+export function EquityCurveChart({ records, priceSourceFilter, timeRange, showAll, today }: Props) {
+  const { series, minDate, maxDate, truncated } = useMemo(
+    () => computeEquitySeries(records, priceSourceFilter, { timeRange, showAll, today }),
+    [records, priceSourceFilter, timeRange, showAll, today],
   );
 
   if (series.length === 0) {
@@ -41,11 +50,10 @@ export function EquityCurveChart({ records, priceSourceFilter }: Props) {
   const plotW = W - M.left - M.right;
   const plotH = H - M.top - M.bottom;
 
-  // 所有点的日期并集（升序），作为 X 域
-  const unionDates = Array.from(
-    new Set(series.flatMap((s) => s.points.map((p) => p.date))),
-  ).sort();
-  const dateIdx = new Map(unionDates.map((d, i) => [d, i]));
+  // X 域统一为派生结果给出的 [minDate, maxDate]（真实日历日，而非点索引）
+  const dateMs = (s: string): number => new Date(`${s}T00:00:00`).getTime();
+  const minMs = minDate ? dateMs(minDate) : NaN;
+  const maxMs = maxDate ? dateMs(maxDate) : NaN;
 
   // Y 域：始终包含 0
   let dataMin = Infinity;
@@ -72,23 +80,27 @@ export function EquityCurveChart({ records, priceSourceFilter }: Props) {
   }
 
   const xFor = (date: string): number => {
-    if (unionDates.length <= 1) return M.left + plotW / 2;
-    const i = dateIdx.get(date) ?? 0;
-    return M.left + (i / (unionDates.length - 1)) * plotW;
+    if (!isFinite(minMs) || !isFinite(maxMs) || minMs === maxMs) return M.left + plotW / 2;
+    const d = dateMs(date);
+    if (!isFinite(d)) return M.left;
+    return M.left + ((d - minMs) / (maxMs - minMs)) * plotW;
   };
   const yFor = (val: number): number => {
     if (yMax === yMin) return M.top + plotH / 2;
     return M.top + (1 - (val - yMin) / (yMax - yMin)) * plotH;
   };
 
-  // X 轴抽稀（5–7 刻度）
-  const tickStep = Math.max(1, Math.ceil(unionDates.length / 6));
+  // X 轴刻度：在 [minDate, maxDate] 上按真实时间均匀取 6 点（含端点）
   const xTicks: { i: number; d: string }[] = [];
-  for (let i = 0; i < unionDates.length; i += tickStep) {
-    xTicks.push({ i, d: unionDates[i] });
-  }
-  if (unionDates.length > 0 && xTicks[xTicks.length - 1].i !== unionDates.length - 1) {
-    xTicks.push({ i: unionDates.length - 1, d: unionDates[unionDates.length - 1] });
+  if (isFinite(minMs) && isFinite(maxMs)) {
+    if (minMs === maxMs) {
+      xTicks.push({ i: 0, d: minDate! });
+    } else {
+      for (let i = 0; i < 6; i++) {
+        const t = minMs + ((maxMs - minMs) * i) / 5;
+        xTicks.push({ i, d: formatLocalDate(new Date(t)) });
+      }
+    }
   }
 
   // Y 轴刻度（含 0）
@@ -97,8 +109,6 @@ export function EquityCurveChart({ records, priceSourceFilter }: Props) {
   for (let k = 0; k <= yIntervals; k++) {
     yTicks.push(yMin + ((yMax - yMin) * k) / yIntervals);
   }
-
-  const truncated = series.length >= 5; // computeEquitySeries 已截断到 5
 
   return (
     <div className="wr-chart">
@@ -140,8 +150,10 @@ export function EquityCurveChart({ records, priceSourceFilter }: Props) {
 
         {/* 各系列折线 / 单点 */}
         {series.map((s) => {
-          if (s.points.length === 1) {
-            const p = s.points[0];
+          // 补平点只用于连成平线，不画 hover 圆点，避免满屏小圆点与误导性「有交易」暗示
+          const realPoints = s.points.filter((p) => !p.synthetic);
+          if (realPoints.length === 1) {
+            const p = realPoints[0];
             const x = xFor(p.date);
             const y = yFor(p.cumulativeReturnPct);
             return (
@@ -176,7 +188,7 @@ export function EquityCurveChart({ records, priceSourceFilter }: Props) {
                 strokeLinejoin="round"
                 strokeLinecap="round"
               />
-              {s.points.map((p) => (
+              {realPoints.map((p) => (
                 <circle
                   key={`${s.strategyId}-${p.date}-${s.source ?? 'na'}`}
                   cx={xFor(p.date)}

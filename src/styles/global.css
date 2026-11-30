@@ -1891,6 +1891,29 @@ button.idx-card:hover {
   font-size: 11px;
   color: var(--muted-2);
 }
+/* 收益曲线右上角「显示全部战法」开关（panel-head 内靠右） */
+.wr-chart-toggle {
+  margin-left: auto;
+  flex: 0 0 auto;
+  padding: 4px 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-2);
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.wr-chart-toggle:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.wr-chart-toggle.on {
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+}
 /* 空数据占位 */
 .wr-chart-empty {
   padding: 48px;

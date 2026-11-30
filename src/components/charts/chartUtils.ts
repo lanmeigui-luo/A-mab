@@ -74,6 +74,8 @@ function bucketOf(holdDays: number): string {
 export interface EquityPoint {
   date: string;
   cumulativeReturnPct: number;
+  /** true = 无真实交易的补平日期：仅用于连成平线，不画 hover 圆点 */
+  synthetic?: boolean;
 }
 
 export interface EquitySeries {
@@ -95,19 +97,110 @@ export interface EquitySeries {
 
 export type SrcFilter = 'all' | PriceSource;
 
+/** 与顶部筛选器一致的时间范围 */
+export type EquityTimeRange = '1w' | '1m' | '3m' | '1y' | 'all';
+
+/** computeEquitySeries 选项（today 可注入，便于离线验收固定基准日） */
+export interface EquitySeriesOptions {
+  /** 按 sellDate 严格过滤；默认 'all'（不过滤） */
+  timeRange?: EquityTimeRange | null;
+  /** true = 显示全部战法；false = 仅累计收益前 5（默认） */
+  showAll?: boolean;
+  /** 计算时间窗口的基准日 YYYY-MM-DD；缺省用当天 */
+  today?: string;
+}
+
+/** computeEquitySeries 返回值：曲线 + 统一 X 域元数据 */
+export interface EquitySeriesResult {
+  series: EquitySeries[];
+  /** 过滤后 X 域最小日期（无数据为 null） */
+  minDate: string | null;
+  /** 过滤后 X 域最大日期（无数据为 null） */
+  maxDate: string | null;
+  /** 是否因超过 5 条而截断（showAll=true 恒为 false） */
+  truncated: boolean;
+  /** 截断前的系列总数 */
+  totalSeries: number;
+}
+
+/** 本地日期字符串（避免 toISOString 的 UTC 偏移把日期挪一天） */
+export function formatLocalDate(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** 时间窗口起始日（含）；'all' / 缺省返回 null 表示不过滤 */
+export function equityRangeStart(
+  range: EquityTimeRange | null | undefined,
+  today?: string,
+): string | null {
+  const days: Record<Exclude<EquityTimeRange, 'all'>, number> = {
+    '1w': 7,
+    '1m': 30,
+    '3m': 90,
+    '1y': 365,
+  };
+  if (!range || range === 'all') return null;
+  const base = today ? new Date(`${today}T00:00:00`) : new Date();
+  base.setDate(base.getDate() - days[range]);
+  return formatLocalDate(base);
+}
+
+/** 生成 [minDate, maxDate] 的连续日历日（升序，含端点） */
+export function enumerateDates(minDate: string, maxDate: string): string[] {
+  const out: string[] = [];
+  if (!minDate || !maxDate || minDate > maxDate) return out;
+  const cur = new Date(`${minDate}T00:00:00`);
+  const end = new Date(`${maxDate}T00:00:00`);
+  // 防呆：异常日期最多展开 5000 天，避免死循环拖死渲染
+  let guard = 0;
+  while (cur <= end && guard++ < 5000) {
+    out.push(formatLocalDate(cur));
+    cur.setDate(cur.getDate() + 1);
+  }
+  return out;
+}
+
 /**
  * 从 records 派生收益曲线系列。
  * - 单一来源口径：每战法 1 条线（来源已在 records 内过滤）。
  * - 'all' 口径：每战法×来源 1 条线（intraday_late 实线 / close 虚线）。
- * - 最多 5 条；超过按末点累计收益降序取前 5（图例注明「仅显示前5」）。
- * - 空数据返回空数组（调用方显示「暂无数据」）。
+ * - timeRange 按 sellDate 严格过滤（口径与顶部筛选器联动），避免画出窗口外的旧数据。
+ * - 每条线都补齐到全局 [minDate, maxDate] 的连续日历日：无交易日用前一日累计收益顺延平线。
+ * - showAll=false 时按末点累计收益降序取前 5；showAll=true 时返回全部。
+ * - 空数据返回空 series + null X 域（调用方显示「暂无数据」）。
  */
 export function computeEquitySeries(
   records: WinRateRecord[],
   priceSourceFilter: SrcFilter,
-): EquitySeries[] {
-  const eligible = records.filter((r) => isEligible(r));
-  if (eligible.length === 0) return [];
+  options: EquitySeriesOptions = {},
+): EquitySeriesResult {
+  const empty: EquitySeriesResult = {
+    series: [],
+    minDate: null,
+    maxDate: null,
+    truncated: false,
+    totalSeries: 0,
+  };
+  const dateFrom = equityRangeStart(options.timeRange, options.today);
+
+  // 严格按 sellDate 过滤（而非记录日），确保「近1月」只画这一个月内平仓的交易。
+  const eligible = records.filter((r) => {
+    if (!isEligible(r)) return false;
+    const sellDate = r.trade.sellDate;
+    if (!sellDate) return false;
+    if (dateFrom && sellDate < dateFrom) return false;
+    return true;
+  });
+  if (eligible.length === 0) return empty;
+
+  // 全局 X 域：所有过滤后 sellDate 的最小/最大，作为每条线的统一日历轴。
+  const sortedDates = eligible.map((r) => r.trade.sellDate as string).sort();
+  const minDate = sortedDates[0];
+  const maxDate = sortedDates[sortedDates.length - 1];
+  const calendar = enumerateDates(minDate, maxDate);
 
   const allMode = priceSourceFilter === 'all';
   const groups = new Map<string, WinRateRecord[]>();
@@ -125,28 +218,28 @@ export function computeEquitySeries(
     const strategyName = recs[0].strategyName;
     const source = allMode ? (recs[0].priceSource as PriceSource | null) : null;
 
-    // 按 sellDate 升序累计
+    // 按 sellDate 升序累计；同日多笔取「当日最后累计值」（升序末条即含当日全部交易）。
     const sorted = recs
       .filter((r) => r.trade.sellDate != null && r.trade.returnPct != null)
       .sort((a, b) =>
         (a.trade.sellDate as string) < (b.trade.sellDate as string) ? -1 : 1,
       );
+    if (sorted.length === 0) continue;
+
     let cum = 0;
-    const rawPoints: EquityPoint[] = [];
+    const byDate = new Map<string, number>();
     for (const r of sorted) {
       cum += r.trade.returnPct as number;
-      rawPoints.push({ date: r.trade.sellDate as string, cumulativeReturnPct: round2(cum) });
+      byDate.set(r.trade.sellDate as string, round2(cum));
     }
-    if (rawPoints.length === 0) continue;
 
-    // 按日期聚合：同一天可能有多笔平仓，累计收益取「当日最后累计值」（升序排列下
-    // 同日期末条即包含当日全部交易后的运行总额），保证每个系列每天仅一个数据点，
-    // 既消除 React duplicate key 告警，也避免同日多点同 X 坐标导致折线画成竖线。
-    const lastByDate = new Map<string, number>();
-    for (const p of rawPoints) lastByDate.set(p.date, p.cumulativeReturnPct);
-    const points: EquityPoint[] = Array.from(lastByDate.entries())
-      .map(([date, cumulativeReturnPct]) => ({ date, cumulativeReturnPct }))
-      .sort((a, b) => (a.date < b.date ? -1 : 1));
+    // 连续日历日补平：无交易日期沿用前一日累计收益，保证整条线不断开。
+    let carry = 0;
+    const points: EquityPoint[] = calendar.map((date) => {
+      const hasTrade = byDate.has(date);
+      if (hasTrade) carry = byDate.get(date)!;
+      return { date, cumulativeReturnPct: carry, synthetic: !hasTrade };
+    });
 
     const label = allMode && source ? `${strategyName}·${SOURCE_LABELS[source]}` : strategyName;
     series.push({
@@ -162,9 +255,16 @@ export function computeEquitySeries(
     });
   }
 
-  // 按末点累计收益降序，最多取前 5
   series.sort((a, b) => b.finalReturn - a.finalReturn);
-  return series.slice(0, 5);
+  const totalSeries = series.length;
+  const showAll = options.showAll === true;
+  return {
+    series: showAll ? series : series.slice(0, 5),
+    minDate,
+    maxDate,
+    truncated: !showAll && totalSeries > 5,
+    totalSeries,
+  };
 }
 
 // ─────────────────────────── 持有周期胜率（HoldDaysWinRateChart 用） ───────────────────────────
