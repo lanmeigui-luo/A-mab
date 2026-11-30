@@ -794,7 +794,8 @@ export function simulateTrade(
     // ④½ 收盘确认动态规则（日K尾盘确认制）：
     //   盘中固定止损/止盈、双边歧义、盘中单边都未触发时，才在收盘判战法专属动态离场。
     //   触发按当日收盘价成交、excluded=false 正常计入胜率（价格明确，不是歧义）。
-    //   只实现日K(OHLCV)可判定的条件；分时/连板池类条件不进引擎（见 dynamicExitReason 注释）。
+    //   只实现日K(OHLCV)可判定的条件；连板池/封单类无数据源条件不进引擎，
+    //   分时/10:00 时点已由 1min 分钟线覆盖（见 dynamicExitReason 注释）。
     const dynReason = dynamicExitReason(record.strategyId, dailyK, i, buyPrice, code, isST);
     if (dynReason) {
       sellDayIdx = i;
