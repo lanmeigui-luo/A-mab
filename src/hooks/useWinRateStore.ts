@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import type { WinRateRecord, TradeRecord, MinuteResolveMeta } from '../domain/winrate';
 import { dedupeRecords, recordBusinessKey } from '../lib/record-dedupe';
+import { extractWinRateRecords, mergeWinRateRecordsAppendOnly } from '../lib/winrate-import';
 import { normalizeClosedTrade } from '../lib/trade-consistency';
 import { isSameDayClose } from '../lib/trade-plan-validity';
 import { isMissingPlanAnomaly } from '../lib/plan-missing';
@@ -239,7 +240,7 @@ export interface ImportSummary {
   reason?: string;
   /** 新增（id 不存在） */
   added: number;
-  /** 更新（id 存在且未平仓，以导入为准覆盖） */
+  /** 历史字段：导入已改为只增不减，恒为 0（保留以兼容既有调用方） */
   updated: number;
   /** 跳过（id 存在且已平仓 / 非法） */
   skipped: number;
@@ -318,42 +319,27 @@ export function useWinRateStore() {
     );
   }, []);
 
-  /** 导入 JSON：校验 + 合并（按 id 去重；已平仓跳过更新） */
+  /**
+   * 导入 JSON：兼容双格式（顶层 records / winRate.records），按 id 只增不减合并。
+   *
+   * 2026-11-30 事故修复：旧实现用 Map + setRecords(merged) 的「替换式」合并，
+   * 且对未平仓记录以导入为准覆盖，中途曾让用户看到记录数骤降。
+   * 导入属于数据救援场景，必须保证旧记录一条不少、一条不改：
+   * 已存在 id 一律跳过（不再区分 open/closed），仅新 id 追加。
+   */
   const importWinRateJson = useCallback((text: string): ImportSummary => {
     try {
-      const p = JSON.parse(text) as Persisted;
-      if (!Array.isArray(p?.records)) {
-        return { ok: false, reason: '文件格式不正确（缺少 records 数组）', added: 0, updated: 0, skipped: 0, total: 0 };
+      const parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
+      const incoming = extractWinRateRecords(parsed);
+      if (incoming.length === 0) {
+        return { ok: false, reason: '未找到可识别的 records 数组', added: 0, updated: 0, skipped: 0, total: state.length };
       }
-      const cleaned = p.records
-        .filter(
-          (r) => r && typeof r.id === 'string' && typeof r.code === 'string' && typeof r.strategyId === 'string',
-        )
-        .map((r) => migrateWinRateRecord(r));
-      if (cleaned.length === 0) {
-        return { ok: false, reason: '无有效记录', added: 0, updated: 0, skipped: 0, total: 0 };
-      }
-      const map = new Map(state.map((r) => [r.id, r] as const));
-      let added = 0;
-      let updated = 0;
-      let skipped = 0;
-      for (const r of cleaned) {
-        const old = map.get(r.id);
-        if (!old) {
-          map.set(r.id, r);
-          added++;
-        } else if (old.trade.status === 'closed') {
-          skipped++; // 已平仓不可覆盖
-        } else {
-          map.set(r.id, r); // 未平仓：以导入为准覆盖
-          updated++;
-        }
-      }
-      const merged = Array.from(map.values());
-      setRecords(merged);
-      return { ok: true, added, updated, skipped, total: merged.length };
+      const cleaned = incoming.map((r) => migrateWinRateRecord(r));
+      const { merged, added, skipped } = mergeWinRateRecordsAppendOnly(state, cleaned);
+      setRecords(merged); // merged 以 state 全体为基底：只增不减，绝不覆盖旧记录
+      return { ok: true, added, updated: 0, skipped, total: merged.length };
     } catch (e) {
-      return { ok: false, reason: (e as Error).message, added: 0, updated: 0, skipped: 0, total: 0 };
+      return { ok: false, reason: (e as Error).message, added: 0, updated: 0, skipped: 0, total: state.length };
     }
   }, []);
 

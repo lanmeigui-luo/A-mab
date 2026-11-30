@@ -23,6 +23,7 @@
     "src/lib/winrate-minute.ts",
     "src/lib/full-code.ts",
     "src/lib/record-dedupe.ts",
+    "src/lib/winrate-import.ts",
     "src/lib/intraday-cleanup.ts",
     "src/lib/trade-consistency.ts",
     "src/lib/floating-return.ts",

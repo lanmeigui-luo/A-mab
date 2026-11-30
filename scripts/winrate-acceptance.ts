@@ -33,6 +33,7 @@ import {
 import { toFullCode, inferMarket } from '../src/lib/full-code';
 import * as fs from 'fs';
 import { dedupeRecords, recordBusinessKey } from '../src/lib/record-dedupe';
+import { extractWinRateRecords, mergeWinRateRecordsAppendOnly } from '../src/lib/winrate-import';
 import { intradayCleanupFields } from '../src/lib/intraday-cleanup';
 import { normalizeClosedTrade, shouldShowIntradayUnfilled, isClosedWithSell } from '../src/lib/trade-consistency';
 import { floatingReturnPct } from '../src/lib/floating-return';
@@ -3001,6 +3002,7 @@ async function main() {
   runBackfillAssertion();
   runPlanOverlayAssertion();
   runSettleFieldsAssertion();
+  runImportSafeAssertion();
 
   console.log(`\n──────── 结果 ────────`);
   console.log(`通过 ${passed} / ${passed + failed}`);
@@ -3234,5 +3236,64 @@ function runSettleFieldsAssertion() {
     check(fn.includes('code[:2].lower() in ("sh", "sz", "bj")'), 'kline_min 识别 sh/sz/bj 前缀');
     check(fn.includes('code = code[2:]'), 'kline_min 剥掉前缀');
     check(fn.indexOf('code = str(code).strip()') < fn.indexOf('ak.stock_zh_a_hist_min_em(symbol=code'), '剥前缀发生在调用 AkShare 之前');
+  }
+}
+
+// ───────── 导入双格式兼容 + 只增不减合并（2026-11-30 导入事故） ─────────
+function runImportSafeAssertion() {
+  section('导入双格式兼容 + 只增不减合并');
+
+  // —— 用例 A：双格式提取 ——
+  {
+    const recA = { ...makeRec({ date: '2026-11-20', code: '600001' }), id: 'a' };
+    const recB = { ...makeRec({ date: '2026-11-21', code: '600002' }), id: 'b' };
+    const recC = { ...makeRec({ date: '2026-11-22', code: '600003' }), id: 'c' };
+
+    check(extractWinRateRecords({ version: 1, records: [recA, recB] }).map((r) => r.id).join(',') === 'a,b', '顶层 records 格式可提取');
+    check(extractWinRateRecords({ app: 'A股博弈雷达', winRate: { version: 1, records: [recA, recC] } }).map((r) => r.id).join(',') === 'a,c', 'winRate.records 格式可提取');
+    const both = extractWinRateRecords({ records: [recA], winRate: { records: [recB, recC] } });
+    check(both.map((r) => r.id).join(',') === 'a,b,c', '双格式同时存在时合并提取');
+    const dup = extractWinRateRecords({
+      records: [{ ...recA, name: '顶层' }],
+      winRate: { records: [{ ...recA, name: '嵌套' }] },
+    });
+    check(dup.length === 1 && dup[0].name === '顶层', '同 id 顶层优先去重');
+    check(extractWinRateRecords(null).length === 0, 'null 解析结果 → 空数组');
+    check(extractWinRateRecords({ version: 1 }).length === 0, '无 records 字段 → 空数组');
+    check(extractWinRateRecords({ records: [recA, { id: 123, code: 'x', strategyId: 's' }, null] }).length === 1, '非法字段与 null 被过滤');
+    check(extractWinRateRecords({ records: 'not-array' }).length === 0, 'records 非数组 → 空数组');
+  }
+
+  // —— 用例 B：只增不减合并 ——
+  {
+    const oldA = { ...makeRec({ date: '2026-11-20', code: '600001' }), id: 'a' };
+    const oldB = { ...makeRec({ date: '2026-11-21', code: '600002' }), id: 'b' };
+    const newC = { ...makeRec({ date: '2026-11-22', code: '600003' }), id: 'c' };
+    const newD = { ...makeRec({ date: '2026-11-23', code: '600004' }), id: 'd' };
+
+    const r = mergeWinRateRecordsAppendOnly([oldA, oldB], [oldB, newC, newD]);
+    check(r.merged.map((x) => x.id).join(',') === 'a,b,c,d', '已存在 id 跳过、新 id 追加');
+    check(r.added === 2 && r.skipped === 1, '摘要 added=2 / skipped=1');
+    check(r.merged[0] === oldA && r.merged[1] === oldB, '旧记录对象引用不变（绝不覆盖）');
+    check(mergeWinRateRecordsAppendOnly([oldA], [newC, newC]).added === 1, '导入批次内部同 id 只加一次');
+    check(mergeWinRateRecordsAppendOnly([], []).merged.length === 0, '空输入 → 空结果');
+
+    const closedA = { ...oldA, trade: { ...oldA.trade, status: 'closed' as const } };
+    const r2 = mergeWinRateRecordsAppendOnly([closedA], [{ ...closedA, name: '覆盖尝试' }]);
+    check(r2.added === 0 && r2.merged[0].name === closedA.name, '已存在 id（含已平仓）一律跳过，不被覆盖');
+  }
+
+  // —— 用例 C：源码静态断言（防回归） ——
+  {
+    const store = fs.readFileSync('src/hooks/useWinRateStore.ts', 'utf8');
+    check(store.includes('extractWinRateRecords(parsed)'), 'importWinRateJson 使用双格式提取');
+    check(store.includes('mergeWinRateRecordsAppendOnly(state, cleaned)'), 'importWinRateJson 使用只增不减合并');
+    check(!store.includes("old.trade.status === 'closed'"), '旧的「已平仓跳过更新」分支已移除');
+    check(!store.includes('map.set(r.id, r); // 未平仓：以导入为准覆盖'), '旧的覆盖式导入已移除');
+    const backup = fs.readFileSync('src/components/DataBackup.tsx', 'utf8');
+    check(backup.includes('extractWinRateRecords(data).length > 0'), 'DataBackup 用双格式提取判断是否导入');
+    check(backup.includes('成功导入 ${summary.added} 条记录，合并去重后共 ${summary.total} 条'), 'UI 提示文案准确');
+    check(!backup.includes('战法胜率 +${summary.added}/~${summary.updated}'), '旧的不准确提示文案已移除');
+    check(backup.includes("replace(/^\\uFEFF/, '')"), '导入时去除 BOM');
   }
 }

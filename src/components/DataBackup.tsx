@@ -3,6 +3,7 @@ import { useWatchList } from '@/hooks/useWatchList';
 import { useStrategyParams } from '@/hooks/useStrategyParams';
 import { useColorBlind } from '@/hooks/useColorBlind';
 import { useWinRateStore } from '@/hooks/useWinRateStore';
+import { extractWinRateRecords } from '@/lib/winrate-import';
 import { STOCK_ROWS, STOCK_INDEX_BUILT_AT } from '@/lib/stock-index';
 
 /**
@@ -42,9 +43,17 @@ export function DataBackup({ onClose }: { onClose: () => void }) {
 
   const doImport = async (file: File) => {
     try {
-      const text = await file.text();
-      const data = JSON.parse(text);
+      const cleanText = (await file.text()).replace(/^\uFEFF/, '');
+      const data = JSON.parse(cleanText);
       const parts: string[] = [];
+
+      // 战法胜率：兼容完整备份包（winRate.records）与纯 winrate 导出（顶层 records）
+      if (extractWinRateRecords(data).length > 0) {
+        const summary = wr.importWinRateJson(cleanText);
+        if (summary.ok) parts.push(`成功导入 ${summary.added} 条记录，合并去重后共 ${summary.total} 条`);
+        else parts.push('战法胜率导入失败：' + (summary.reason ?? '未知原因'));
+      }
+
       if (data?.watchlist?.items) {
         wl.importJson(JSON.stringify(data.watchlist));
         parts.push('自选股 ' + (data.watchlist.items.length ?? 0) + ' 条');
@@ -54,12 +63,8 @@ export function DataBackup({ onClose }: { onClose: () => void }) {
         parts.push('战法参数 ' + Object.keys(data.strategyParams.params).length + ' 个');
       }
       if (typeof data?.colorBlind === 'boolean' && data.colorBlind !== cb.on) cb.toggle();
-      if (Array.isArray(data?.winRate?.records)) {
-        const summary = wr.importWinRateJson(JSON.stringify(data.winRate));
-        if (summary.ok) parts.push(`战法胜率 +${summary.added}/~${summary.updated}`);
-        else parts.push('战法胜率导入失败');
-      }
-      setMsg(parts.length ? '导入完成：' + parts.join(' · ') : '导入完成（无可识别数据）');
+
+      setMsg(parts.length ? parts.join(' · ') : '导入完成（无可识别数据）');
     } catch (e) {
       setMsg('导入失败：' + String((e as Error).message || e));
     }
