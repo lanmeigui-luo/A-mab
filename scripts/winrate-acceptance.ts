@@ -2567,6 +2567,95 @@ function runBuyRangeLabelAssertion() {
   }
 }
 
+// ───────── 记录日封板分时机：不得扼杀次日买入战法（2026-11-30「旋极信息」事故） ─────────
+function runLimitUpTimingAssertion() {
+  section('封板分时机 L1：后端按 buyTiming 分流，次日介入型保留买入区间');
+  {
+    const tp = fs.readFileSync('server/strategies/tradeplan.mjs', 'utf8');
+    check(tp.includes('const BUY_TIMING_BY_STRATEGY'), '后端存在买入时机映射');
+    check(tp.includes("'ma-bull': 't_next_open'"), '均线多头 = 次日开盘买（旋极信息同款）');
+    check(tp.includes("'overnight-hold': 't_close'"), '隔夜持股 = 记录日尾盘买');
+    check(tp.includes("'first-board': 't_close_or_next_open'"), '首板打板 = 收盘优先、买不到顺延次日');
+    check(tp.includes("'pullback-buy': 't_close_or_next_open'"), '低吸回踩 = 收盘优先、买不到顺延次日');
+    check(tp.includes("if (buyTiming === 't_close') {"), '涨停分支按 t_close 单独处理');
+    check(tp.includes('limitUpNextSession = true'), '次日介入型涨停有显式标记');
+    check(tp.includes('buyHigh = r2(base * 1.03)'), '次日区间上限 = 涨停基准价 ×1.03');
+    check(tp.includes('buyTiming,'), '计划下发 buyTiming 字段');
+    check(tp.includes('limitUpNextSession,'), '计划下发 limitUpNextSession 字段');
+  }
+
+  section('封板分时机 L2：快照透传与记录落库');
+  {
+    const snap = fs.readFileSync('server/winrateSnapshot.mjs', 'utf8');
+    check(snap.includes('limitUpNextSession: hit.tradePlan?.limitUpNextSession === true'),
+          '快照透传次日介入标记');
+    const rec = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+    check(rec.includes('limitUpNextSession: h.tradePlan?.limitUpNextSession === true'),
+          '收盘快照生成的记录落库次日介入标记');
+    check(rec.includes('limitUpNextSession: hit.tradePlan?.limitUpNextSession === true'),
+          '盘中生成的记录落库次日介入标记');
+    const po = fs.readFileSync('src/lib/plan-overlay.ts', 'utf8');
+    check(po.includes('limitUpNextSession: record.limitUpNextSession === true'),
+          '历史记录重建 TradePlan 时继承次日介入标记');
+    const wr = fs.readFileSync('src/domain/winrate.ts', 'utf8');
+    check(wr.includes('limitUpNextSession?: boolean;'), '类型层新增 limitUpNextSession 字段');
+  }
+
+  section('封板分时机 L3：前端展示不吞区间（纯函数行为）');
+  {
+    const next = describeBuyRange({
+      buyLow: 10, buyHigh: 10.3,
+      buyBlockedByLimitUp: true,
+      limitUpNextSession: true,
+      buyTiming: 't_next_open',
+    });
+    check(next.text === '10~10.30（记录日封板，计划次日介入）',
+          `次日介入型显示区间+提示（实际 ${next.text}）`);
+    check(next.tone === 'warn', '次日介入型保留告警色，提示记录日封板');
+    const closeOnly = describeBuyRange({
+      buyLow: null, buyHigh: null,
+      buyBlockedByLimitUp: true,
+      buyTiming: 't_close',
+    });
+    check(closeOnly.text === '当日封板涨停，无法买入',
+          `t_close 仍判当日无法买入（实际 ${closeOnly.text}）`);
+    // 老记录无标记：只要不是 t_close，封板也不该吞掉区间
+    const legacy = describeBuyRange({ buyLow: 10, buyHigh: 10.3, buyBlockedByLimitUp: true });
+    check(legacy.text.includes('10~10.3'), '老记录有区间时不被封板标记吞掉（零回归）');
+  }
+
+  section('封板分时机 L4：引擎不再放弃监控（行为级）');
+  {
+    const plan = {
+      buyLow: 10,
+      buyHigh: 10.3,
+      stop: 9.4,
+      target1: 11,
+      target2: 12,
+      buyBlockedByLimitUp: true,
+      limitUpNextSession: true,
+      buyTiming: 't_next_open' as const,
+    };
+    check(isPlanTradable(plan) === true,
+          '封板次日介入计划通过 isPlanTradable → 盘中监控不会放弃');
+    check(describeBuyRange(plan).text.includes('次日介入'), '展示口径与可执行口径一致');
+  }
+
+  section('封板分时机 L5：UI 全线不再用封板标记屏蔽区间');
+  {
+    const sd = fs.readFileSync('src/components/StockDetail.tsx', 'utf8');
+    check(sd.includes('describeBuyRange(g.plan).text'), '记录战法区使用统一口径');
+    check(sd.includes('describeBuyRange(tradePlan).text'), '实时买卖计划区使用统一口径');
+    const kl = fs.readFileSync('src/components/KlineChart.tsx', 'utf8');
+    check(!kl.includes('!effectivePlan.buyBlockedByLimitUp'),
+          'K 线买入区间线不再因封板标记被屏蔽');
+    const ss = fs.readFileSync('src/components/StrategyScreen.tsx', 'utf8');
+    check(ss.includes('tp.buyLow != null && tp.buyHigh != null'),
+          '策略页先判区间、再判封板');
+    check(ss.includes('（次日介入）'), '策略页标注次日介入');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -3141,6 +3230,7 @@ async function main() {
   runTodayPrevCloseAssertion();
   runT1AndPlanAssertion();
   runBuyRangeLabelAssertion();
+  runLimitUpTimingAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();

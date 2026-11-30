@@ -236,6 +236,8 @@ function recordsFromSnapshot(snapshot: WinRateSnapshot, isHistorical: boolean): 
         buyHigh: h.tradePlan?.buyHigh ?? null,
         buyBasis: h.tradePlan?.buyBasis ?? null,
         buyBlockedByLimitUp: h.tradePlan?.buyBlockedByLimitUp === true,
+        // 记录日封板但计划次日介入：必须随记录落库，否则详情/K线会把已生成的次日区间误判为作废。
+        limitUpNextSession: h.tradePlan?.limitUpNextSession === true,
         missing: Array.isArray(h.tradePlan?.missing) ? h.tradePlan.missing : [],
         stop: h.tradePlan?.stop ?? null,
         target1: h.tradePlan?.target1 ?? null,
@@ -479,11 +481,13 @@ export function useWinRateRecorder() {
             signalStrength: hit.strategies.find((s) => s.id === cfg.strategyId)?.hitRatio ?? null,
             signalStrengthSource: 'hitRatio',
             recordedPrice: hit.price ?? null,
-            // 复用 TradePlan 买卖区间（涨停时 buyLow/buyHigh 已被后端置 null）
+            // 复用 TradePlan 买卖区间：t_close 涨停才置 null；次日介入型涨停仍有区间，
+            // 由 limitUpNextSession 标记，不能按「涨停不可买入」丢弃。
             buyLow: hit.tradePlan?.buyLow ?? null,
             buyHigh: hit.tradePlan?.buyHigh ?? null,
             buyBasis: hit.tradePlan?.buyBasis ?? null,
             buyBlockedByLimitUp: hit.tradePlan?.buyBlockedByLimitUp === true,
+            limitUpNextSession: hit.tradePlan?.limitUpNextSession === true,
             missing: Array.isArray(hit.tradePlan?.missing) ? hit.tradePlan.missing : [],
             stop: hit.tradePlan?.stop ?? null,
             target1: hit.tradePlan?.target1 ?? null,

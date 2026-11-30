@@ -39,6 +39,8 @@ export function planFromRecord(record: WinRateRecord | null | undefined): TradeP
         : null,
     buyBasis: record.buyBasis ?? '',
     buyBlockedByLimitUp: record.buyBlockedByLimitUp === true,
+    buyTiming: record.buyTiming,
+    limitUpNextSession: record.limitUpNextSession === true,
     stop: record.stop ?? null,
     stopBasis: '',
     stopLossPct: null,

@@ -237,7 +237,7 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
 
       // 买卖点标注（只在价格落在纵轴范围内时画）
       const planLines = [
-        effectivePlan != null && effectivePlan.buyLow != null && effectivePlan.buyHigh != null && !effectivePlan.buyBlockedByLimitUp
+        effectivePlan != null && effectivePlan.buyLow != null && effectivePlan.buyHigh != null
           ? { kind: 'band', from: y(effectivePlan.buyLow), to: y(effectivePlan.buyHigh), color: PLAN_COLORS.buy, text: `买入区间 ${fmtNum(effectivePlan.buyLow)}~${fmtNum(effectivePlan.buyHigh)}` }
           : null,
         effectivePlan?.stop != null
@@ -410,7 +410,7 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
 
     // 买卖点标注（只在价格落在纵轴范围内时画）
     const planLines = [
-      effectivePlan != null && effectivePlan.buyLow != null && effectivePlan.buyHigh != null && !effectivePlan.buyBlockedByLimitUp
+      effectivePlan != null && effectivePlan.buyLow != null && effectivePlan.buyHigh != null
         ? { kind: 'band', from: y(effectivePlan.buyLow), to: y(effectivePlan.buyHigh), color: PLAN_COLORS.buy, text: `买入区间 ${fmtNum(effectivePlan.buyLow)}~${fmtNum(effectivePlan.buyHigh)}` }
         : null,
       effectivePlan?.stop != null

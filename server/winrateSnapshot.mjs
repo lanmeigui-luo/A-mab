@@ -93,10 +93,10 @@ function projectHit(hit) {
       // 【买入区间空值原因】后端 buildTradePlan 已给出，必须透传，前端才能解释 '—'
       buyBasis: hit.tradePlan?.buyBasis ?? null,
       buyBlockedByLimitUp: hit.tradePlan?.buyBlockedByLimitUp === true,
-      missing: Array.isArray(hit.tradePlan?.missing) ? hit.tradePlan.missing : [],
-      // 【买入区间空值原因】后端 buildTradePlan 已给出，必须透传，前端才能解释 '—'
-      buyBasis: hit.tradePlan?.buyBasis ?? null,
-      buyBlockedByLimitUp: hit.tradePlan?.buyBlockedByLimitUp === true,
+      // 【记录日封板分时机】buyBlockedByLimitUp 仅表示记录日买不到；次日介入型必须透传，
+      // 否则前端会把已生成的次日区间误判为「涨停不可买入」，引擎直接放弃监控。
+      buyTiming: hit.tradePlan?.buyTiming ?? undefined,
+      limitUpNextSession: hit.tradePlan?.limitUpNextSession === true,
       missing: Array.isArray(hit.tradePlan?.missing) ? hit.tradePlan.missing : [],
     },
   };

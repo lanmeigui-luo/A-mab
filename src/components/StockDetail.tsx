@@ -23,6 +23,7 @@ import { useWinRateStore } from '@/hooks/useWinRateStore';
 import { computeWinRateStats, filterWinRateRecords } from '@/lib/winrate-stats';
 import { TRADE_VIEW_STATUS_LABELS, tradeViewCategory } from '@/domain/winrate';
 import { buildSignalGroups } from '@/lib/plan-overlay';
+import { describeBuyRange } from '@/lib/buy-range-label';
 import type { TradePlan } from '@/domain/strategy';
 
 // 切股票时清空旧轮询数据；具名常量避免布尔位置歧义（enabled 与 resetOnDepChange 都是 boolean）
@@ -465,13 +466,7 @@ export function StockDetail({ fullCode, name, quote, resp, watchList, onToast, n
                   <div className="recorded-plan-summary">
                     <div>
                       <span>买入区间</span>
-                      <strong>
-                        {g.plan.buyBlockedByLimitUp
-                          ? '涨停不可买入'
-                          : g.plan.buyLow != null
-                            ? `${fmtNum(g.plan.buyLow)}~${fmtNum(g.plan.buyHigh)}`
-                            : '不可算'}
-                      </strong>
+                      <strong>{describeBuyRange(g.plan).text}</strong>
                     </div>
                     <div>
                       <span>止损价</span>
@@ -544,13 +539,7 @@ export function StockDetail({ fullCode, name, quote, resp, watchList, onToast, n
               <div className="plan-grid">
                 <div>
                   <span>买入区间</span>
-                  <strong>
-                    {tradePlan.buyBlockedByLimitUp
-                      ? '涨停不可买入'
-                      : tradePlan.buyLow != null
-                        ? `${fmtNum(tradePlan.buyLow)}~${fmtNum(tradePlan.buyHigh)}`
-                        : '不可算'}
-                  </strong>
+                  <strong>{describeBuyRange(tradePlan).text}</strong>
                   <em>{tradePlan.buyBasis}</em>
                 </div>
                 <div>

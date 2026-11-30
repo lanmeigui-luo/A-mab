@@ -75,8 +75,12 @@ export interface TradePlan {
   buyHigh: number | null;
   buyMid: number | null;
   buyBasis: string;
-  /** 涨停时不给出买入区间 */
+  /** 记录日封板（为 true 仅表示记录日买不到，不代表交易作废；次日介入看 limitUpNextSession） */
   buyBlockedByLimitUp: boolean;
+  /** 买入时机：t_close / t_next_open / t_close_or_next_open（与后端映射一致） */
+  buyTiming?: 't_close' | 't_next_open' | 't_close_or_next_open';
+  /** 记录日封板但顺延次日介入：次日买入区间已生成，不得按「涨停不可买入」处理 */
+  limitUpNextSession?: boolean;
   stop: number | null;
   stopBasis: string;
   stopLossPct: number | null;

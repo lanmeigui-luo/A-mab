@@ -5,7 +5,10 @@
  * 1. 全部由规则引擎按真实 K 线/行情计算，**不依赖模型**，也不做任何预测
  * 2. 拿不到输入（如 MA10、前高、前低）时对应项返回 null 并写明原因，
  *    **绝不用当前价 ± 固定百分比硬凑**
- * 3. 涨停状态下买入区间一律写「涨停不可买入」，并给出以涨停价为基准的目标位
+ * 3. 涨停按买入时机分流（2026-11-30「旋极信息」事故）：
+ *    - t_close：记录日尾盘买，封板即当日买不进 → 区间置空；
+ *    - t_next_open / t_close_or_next_open：封板只说明记录日买不到，次日仍是合法买入日，
+ *      必须以涨停价为基准给出次日区间（记录日封板，计划次日介入），不得作废整笔交易。
  * 4. 盈亏比 = (目标1 - 买入中值) / (买入中值 - 止损)；分母 ≤0 时返回 null（无意义）
  */
 
@@ -22,6 +25,26 @@ const POSITION_BY_RISK = {
 };
 
 const r2 = (v) => (v == null ? null : +v.toFixed(2));
+
+/**
+ * 买入时机映射：与前端 src/domain/winrate-config.ts 的 WINRATE_STRATEGY_CONFIG 保持一致。
+ * t_close 仅记录日尾盘介入（隔夜持股法），封板即当日作废；
+ * 其余战法要么次日开盘买、要么记录日买不到顺延次日，封板都不能抹掉次日的买入机会。
+ */
+const BUY_TIMING_BY_STRATEGY = {
+  'first-board': 't_close_or_next_open',
+  'board-advance': 't_next_open',
+  'trend-break': 't_next_open',
+  'ma-bull': 't_next_open',
+  'dragon': 't_close_or_next_open',
+  'pullback-buy': 't_close_or_next_open',
+  'dragon-return': 't_next_open',
+  'oversold-bounce': 't_next_open',
+  'ultra-short': 't_next_open',
+  'volume-price-up': 't_next_open',
+  'overnight-hold': 't_close',
+  event: 't_next_open',
+};
 
 /**
  * 趋势类战法止损：在 MA20、2×ATR、-7% 三个候选中取**离买入中值最近**的一个。
@@ -59,6 +82,7 @@ export function buildTradePlan({ ind, snap, strategyIds = [] } = {}) {
   // 主战法：取命中列表中风险最低（最稳）的一个作为买卖计划依据
   const primaryId = pickPrimary(strategyIds);
   const def = S[primaryId];
+  const buyTiming = BUY_TIMING_BY_STRATEGY[primaryId] ?? 't_next_open';
   const risk = def?.risk ?? '中风险';
 
   let buyLow = null;
@@ -246,11 +270,24 @@ export function buildTradePlan({ ind, snap, strategyIds = [] } = {}) {
     }
   }
 
-  // 涨停状态：只屏蔽买入区间，止损/目标保留并注明以现价为参考
+  // 涨停状态：按买入时机分流（2026-11-30「旋极信息」事故）
+  // - t_close：记录日尾盘买，封板即当日无法成交 → 区间置空；
+  // - t_next_open / t_close_or_next_open：封板只说明记录日买不到，次日仍是合法买入日，
+  //   必须以涨停价为基准给出次日区间，否则下游 isPlanTradable 因缺 buyLow/buyHigh 直接放弃监控。
+  //   止损/目标继续保留并按涨停价基准计算，交由 1min 监控判定次日能否高开/回踩介入。
+  let limitUpNextSession = false;
   if (limitUp) {
-    buyLow = null;
-    buyHigh = null;
-    buyBasis = '涨停不可买入（止损与目标以现价为参考，供次日使用）';
+    if (buyTiming === 't_close') {
+      buyLow = null;
+      buyHigh = null;
+      buyBasis = '当日封板涨停，无法买入（本战法仅记录日尾盘介入）';
+    } else {
+      limitUpNextSession = true;
+      const base = price; // 记录日收盘即封板价，作为次日区间基准
+      buyLow = r2(base);
+      buyHigh = r2(base * 1.03);
+      buyBasis = `记录日封板，计划次日介入：以涨停基准价 ${r2(base)} 为下限，次日高开 0~3%（上限 ${r2(base * 1.03)}）区间内由 1min 监控判定`;
+    }
   }
 
   // ── 出口防线：目标价倒挂强制修正（2026-11-30「引擎死锁」事故）──────────
@@ -272,7 +309,8 @@ export function buildTradePlan({ ind, snap, strategyIds = [] } = {}) {
     target2 = fixed;
   }
 
-  // 盈亏比：买入中值为基准；涨停时无买入价，改用现价并在 buyBasis 中说明
+  // 盈亏比：买入中值为基准；t_close 涨停无买入价时退回现价并在 buyBasis 中说明，
+  // 次日介入型涨停已有区间，直接用区间中值。
   const mid = buyLow != null && buyHigh != null ? (buyLow + buyHigh) / 2 : limitUp ? price : null;
   const denom = mid != null && stop != null ? mid - stop : null;
   const numer = mid != null && target1 != null ? target1 - mid : null;
@@ -289,8 +327,12 @@ export function buildTradePlan({ ind, snap, strategyIds = [] } = {}) {
     buyHigh: r2(buyHigh),
     buyMid: r2(mid),
     buyBasis,
-    /** 涨停时前端直接展示这句话 */
+    /** 记录日封板（true 仅表示「记录日买不到」，不代表交易作废；次日介入看 limitUpNextSession） */
     buyBlockedByLimitUp: limitUp,
+    /** 买入时机：t_close / t_next_open / t_close_or_next_open（与前端战法配置一致） */
+    buyTiming,
+    /** 记录日封板但计划顺延次日介入（次日区间已生成，不得按「涨停不可买入」处理） */
+    limitUpNextSession,
     stop: r2(stop),
     stopBasis,
     stopLossPct: mid != null && stop != null ? +(((stop - mid) / mid) * 100).toFixed(2) : null,

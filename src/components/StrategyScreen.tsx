@@ -217,9 +217,13 @@ function signalLevel(hit: ScreenHit): { label: string; cls: string } {
 
 function buyRange(tp: TradePlan | null | undefined): string {
   if (!tp) return DASH;
+  // 记录日封板但顺延次日：区间已生成，必须展示，不能吞成「涨停不可买入」。
+  if (tp.buyLow != null && tp.buyHigh != null) {
+    const range = `${fmtNum(tp.buyLow)}~${fmtNum(tp.buyHigh)}`;
+    return tp.buyBlockedByLimitUp && tp.limitUpNextSession ? `${range}（次日介入）` : range;
+  }
   if (tp.buyBlockedByLimitUp) return '涨停不可买入';
-  if (tp.buyLow == null || tp.buyHigh == null) return '不可算';
-  return `${fmtNum(tp.buyLow)}~${fmtNum(tp.buyHigh)}`;
+  return '不可算';
 }
 
 export function StrategyScreen({

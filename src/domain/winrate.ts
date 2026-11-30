@@ -422,6 +422,8 @@ export interface WinRateRecord {
   /** 买入区间空值原因（涨停 / 未命中战法 / 数据缺失），旧记录缺省 */
   buyBasis?: string | null;
   buyBlockedByLimitUp?: boolean;
+  /** 记录日封板但计划顺延次日介入（次日区间已生成，不得判为整笔作废） */
+  limitUpNextSession?: boolean;
   missing?: string[];
   /** 止损价（元）；拿不到为 null */
   stop: number | null;
@@ -604,8 +606,10 @@ export interface WinRateSnapshotHit {
     buyTiming?: BuyTiming;
     /** 买入区间生成依据 / 空值原因（涨停、未命中战法、数据缺失） */
     buyBasis?: string | null;
-    /** 当日封板涨停导致无法买入（后端直接给出的判定） */
+    /** 记录日封板（仅表示记录日买不到，不代表交易作废） */
     buyBlockedByLimitUp?: boolean;
+    /** 记录日封板但顺延次日介入（次日区间已生成，前端不得判为「涨停不可买入」） */
+    limitUpNextSession?: boolean;
     /** 计划计算时缺失的输入字段清单 */
     missing?: string[];
   };
