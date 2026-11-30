@@ -927,7 +927,7 @@ async function backfillByStrategy(
     runDailyCycle,
     /** 手动补全所有历史缺口（含自动范围外），每批3天，批间让出主线程；幂等可中断 */
     backfillAllHistory: (onProgress?: (date: string, done: number, total: number) => void) => {
-      if (backfillInFlight) return Promise.resolve({ days: 0, added: 0, replaced: 0, skippedDates: ['in-flight'] });
+      if (backfillInFlight) return Promise.resolve({ days: 0, added: 0, replaced: 0, skippedDates: ['in-flight'], settle: undefined });
       return (async () => {
         const datesRes = await marketApi.winrateSnapshotDates().catch(() => null);
         const snapshotDates = datesRes?.ok && Array.isArray(datesRes.dates) ? datesRes.dates : [];
@@ -946,7 +946,12 @@ async function backfillByStrategy(
           done += batch.length;
           await yieldToUI();
         }
-        return totals;
+        // 【2026-11-30 事故修复】手动补全是独立于 runDailyCycle 的入口：补进来的历史 close
+        // 记录是 status=open / buyPrice=null（「已记录/待买入」），不在这里结算就会永远卡住。
+        // canSettleRecord 无「只能结算今天」的日期守卫，历史日期 open 记录照常按买入日 K 判定；
+        // 放在所有批次之后统一跑一次，避免每批重复结算（实盘 6 天 227 条曾全部卡死）。
+        const settle = await settleOpenRecords();
+        return { ...totals, settle };
       })();
     },
     isBackfillInFlight: inFlight,

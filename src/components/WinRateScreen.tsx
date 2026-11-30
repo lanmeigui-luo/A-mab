@@ -91,7 +91,7 @@ function WinRateScreenInner({
   onOpenKline?: (fullCode: string, name: string, nav?: NavContext | null, overridePlan?: TradePlan | null, overrideStrategyName?: string | null) => void;
   onCloseKline?: () => void;
   onNavigate?: (delta: number) => void;
-  onBackfillAll?: (onProgress?: (date: string, done: number, total: number) => void) => Promise<{ days: number; added: number }>;
+  onBackfillAll?: (onProgress?: (date: string, done: number, total: number) => void) => Promise<{ days: number; added: number; settle?: { settled: number } }>;
   onEstimateBackfill?: () => Promise<{ days: number; records: number }>;
   backfillInFlight?: boolean;
 }) {
@@ -105,7 +105,7 @@ function WinRateScreenInner({
     setBackfillProgress('正在准备…');
     const r = await onBackfillAll((date, done, total) => setBackfillProgress(`正在补齐 ${date} · ${done}/${total}`));
     setBackfillProgress(null);
-    setBackfillToast(`已补齐 ${r.days} 天 / ${r.added} 条`);
+    setBackfillToast(`已补齐 ${r.days} 天 / ${r.added} 条，结算 ${r.settle?.settled ?? 0} 笔`);
     window.setTimeout(() => setBackfillToast(null), 5000);
   };
   const onBackfillClick = async () => {
@@ -458,7 +458,7 @@ export function WinRateScreen({
   onOpenKline?: (fullCode: string, name: string, nav?: NavContext | null, overridePlan?: TradePlan | null, overrideStrategyName?: string | null) => void;
   onCloseKline?: () => void;
   onNavigate?: (delta: number) => void;
-  onBackfillAll?: (onProgress?: (date: string, done: number, total: number) => void) => Promise<{ days: number; added: number }>;
+  onBackfillAll?: (onProgress?: (date: string, done: number, total: number) => void) => Promise<{ days: number; added: number; settle?: { settled: number } }>;
   onEstimateBackfill?: () => Promise<{ days: number; records: number }>;
   backfillInFlight?: boolean;
 }) {

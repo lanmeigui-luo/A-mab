@@ -3003,6 +3003,7 @@ async function main() {
   runPlanOverlayAssertion();
   runSettleFieldsAssertion();
   runImportSafeAssertion();
+  runBackfillSettleAssertion();
 
   console.log(`\n──────── 结果 ────────`);
   console.log(`通过 ${passed} / ${passed + failed}`);
@@ -3295,5 +3296,60 @@ function runImportSafeAssertion() {
     check(backup.includes('成功导入 ${summary.added} 条记录，合并去重后共 ${summary.total} 条'), 'UI 提示文案准确');
     check(!backup.includes('战法胜率 +${summary.added}/~${summary.updated}'), '旧的不准确提示文案已移除');
     check(backup.includes("replace(/^\\uFEFF/, '')"), '导入时去除 BOM');
+  }
+}
+
+// ───────── 补拉后结算：手动补全历史快照必须立刻结算（2026-11-30 事故） ─────────
+function runBackfillSettleAssertion() {
+  section('补拉后结算：手动补全历史快照立刻结算');
+
+  // —— 用例 A：静态接线（防回归） ——
+  {
+    const src = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+    const fn = src.slice(src.indexOf('backfillAllHistory:'), src.indexOf('isBackfillInFlight:'));
+    check(fn.includes('await settleOpenRecords()'), '手动补全完成后调用 settleOpenRecords');
+    check(
+      fn.indexOf('await settleOpenRecords()') < fn.indexOf('return { ...totals, settle }'),
+      '结算发生在所有批次完成、返回之前（不是每批重复结算）',
+    );
+    check(fn.includes('return { ...totals, settle }'), '结算结果随返回值回传给 UI');
+    const scr = fs.readFileSync('src/components/WinRateScreen.tsx', 'utf8');
+    check(scr.includes('结算 ${r.settle?.settled ?? 0} 笔'), 'UI 提示带结算笔数');
+    const sim = fs.readFileSync('src/lib/winrate-sim.ts', 'utf8');
+    const guard = sim.slice(sim.indexOf('export function canSettleRecord'), sim.indexOf('/** 深拷贝入参 trade'));
+    check(!guard.includes('today'), 'canSettleRecord 不含「只能结算今天」的日期守卫');
+  }
+
+  // —— 用例 B：历史日期 open 记录可结算（纯函数行为） ——
+  {
+    const plan = { buyLow: 10, buyHigh: 10.5, stop: 9, target1: 11, target2: 12 };
+    const histDate = '2026-11-13';
+    const rec = makeRec({ date: histDate, ...plan });
+    const d1 = k(histDate, 10, 10.3, 9.9, 10.1);
+    const d2 = k('2026-11-14', 10.2, 10.4, 10.0, 10.3);
+    const d3 = k('2026-11-17', 10.3, 10.5, 10.1, 10.4);
+    const daily = [...HIST, d1, d2, d3];
+    check(canSettleRecord(rec, daily) === true, '历史日期 t_next_open open 记录可结算（无日期守卫）');
+    const { trade } = simulateTrade(rec, daily);
+    check(tradeViewCategory({ ...rec, trade }) !== 'recorded', '历史记录结算后不再停留「已记录」');
+    check(trade.status === 'closed' || trade.status === 'open', '历史记录落到真实状态（持仓中/已平仓）');
+    const closeRec = makeRec({ date: histDate, ...plan });
+    closeRec.buyTiming = 't_close';
+    check(canSettleRecord(closeRec, daily) === true, '历史日期 t_close 记录同样可结算（日K已定稿）');
+  }
+
+  // —— 用例 C：no_signal 空仓占位不参与结算、留在明细表作为留痕 ——
+  {
+    const src = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+    const ns = makePlaceholderRecord({
+      date: '2026-11-13', kind: 'no_signal', strategyId: 'trend-break', strategyName: '趋势突破',
+      priceSource: 'close', backfilled: true, recordedAt: '2026-11-13T15:05:00.000Z',
+    });
+    check(ns.trade.status === 'empty', 'no_signal 占位仍是 empty 状态');
+    check(tradeViewCategory(ns) === 'empty', 'no_signal 独立分类（行内「无信号」），留在明细表作为留痕');
+    check(
+      src.includes("getLiveRecords().filter((r) => r.trade.status === 'open')"),
+      '结算只处理 open，no_signal(empty) 不会被误结算',
+    );
   }
 }
