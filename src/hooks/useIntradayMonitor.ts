@@ -35,9 +35,9 @@
  *  - 用 per-code 游标（lastCursor）记录已处理到的最新 bar 时刻，避免重复判定同一根 bar。
  */
 
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { useWinRateStore, getLiveRecords, type WinRateTradePatch } from './useWinRateStore';
-import { fetchMinuteBars, toFullCode } from './useWinRateRecorder';
+import { fetchMinuteBars, toFullCode, extractOvernightConfirmedRecords } from './useWinRateRecorder';
 import { marketApi } from '../services/market';
 import { isWithinTradingHours, RECORD_CUTOFF_MINS, isWeekday } from '../lib/tradingTime';
 import { evaluateIntradayTrigger, buildIntradayClosePatch } from '../lib/intraday-trigger';
@@ -55,6 +55,7 @@ import { normalizeTradePlanHierarchy } from '../lib/plan-normalize';
 import {
   isOvernightWindowRecord,
   evaluateOvernightEntry,
+  isWithinOvernightMonitorWindow,
 } from '../lib/overnight-entry';
 import type { Quote } from '../domain/types';
 
@@ -349,8 +350,39 @@ function processCode(
 }
 
 export function useIntradayMonitor(): void {
-  const { updateTrade } = useWinRateStore();
+  const { updateTrade, appendRecords } = useWinRateStore();
   const cursorRef = useRef<Map<string, string>>(new Map());
+  /** 盘中隔夜候选同步互斥锁：避免 60s 轮询与 visibilitychange 回填并发落库 */
+  const overnightSyncRef = useRef(false);
+
+  /**
+   * 【2026-11-30 隔夜时序修复】14:55~15:00 窗口内，从当天快照即时落库隔夜 confirmed 候选。
+   * 后端 14:57 复核已把带 entryPriceHint 的候选写进快照，但旧链路要等 15:05 backfill 才落库，
+   * 那时监控窗口已过 → 福达股份「后端成交、前端待买入」。这里在窗口内补上即时落库，
+   * 使下面的 getPendingEntries 能拿到记录、由 evaluateOvernightEntry 兑现 hint。
+   * 只增不减：按业务键过滤，appendRecords 内部再按 id + 业务键双重去重，已结算记录绝不覆盖。
+   */
+  const syncOvernightCandidates = useCallback(async (): Promise<void> => {
+    const now = new Date();
+    if (!isWithinOvernightMonitorWindow(now)) return;
+    if (overnightSyncRef.current) return;
+    overnightSyncRef.current = true;
+    try {
+      const snapRes = await marketApi.winrateSnapshot(localDate(now));
+      if (!snapRes.ok || !('snapshot' in snapRes) || !snapRes.snapshot) return;
+      const fresh = extractOvernightConfirmedRecords(snapRes.snapshot);
+      if (fresh.length === 0) return;
+      const existingKeys = new Set(
+        getLiveRecords().map((r) => r.date + ':' + r.strategyId + ':' + r.code),
+      );
+      const toAdd = fresh.filter((r) => !existingKeys.has(r.date + ':' + r.strategyId + ':' + r.code));
+      if (toAdd.length) appendRecords(toAdd);
+    } catch {
+      /* 快照端点不可达：保持静默，下一轮重试 */
+    } finally {
+      overnightSyncRef.current = false;
+    }
+  }, [appendRecords]);
 
   useEffect(() => {
     let alive = true;
@@ -358,6 +390,8 @@ export function useIntradayMonitor(): void {
     /** 一轮扫描：非交易时段直接跳过；/api/quote 粗筛 → 按 code 去重串行拉分钟线 → 判定 */
     const sweep = async (limit: number): Promise<void> => {
       if (!isWithinTradingHours()) return;
+      // 盘中隔夜候选即时落库（仅 14:55~15:00 窗口生效，其余时段零开销）
+      await syncOvernightCandidates();
       const today = localDate();
       const sellRecs = getMonitable(today);
       const buyRecs = getPendingEntries(today);
@@ -424,5 +458,5 @@ export function useIntradayMonitor(): void {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [updateTrade]);
+  }, [updateTrade, syncOvernightCandidates]);
 }

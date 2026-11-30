@@ -12,10 +12,30 @@
  * 零副作用：不读 localStorage / 不调 API / 不碰 React。
  */
 
-import type { WinRateRecord, EntryTimeWindow } from '../domain/winrate';
+import type { WinRateRecord, EntryTimeWindow, WinRateSnapshotStrategy, WinRateSnapshotHit } from '../domain/winrate';
 import type { MinuteBar } from './winrate-minute';
 import type { Quote } from '../domain/types';
 import { parseHHMM } from './tradingTime';
+
+/**
+ * 【2026-11-30 隔夜时序修复】从隔夜战法的快照条目中筛出「14:57 复核确认成交」的候选（纯函数）。
+ *
+ * 只有同时满足：未标 unfilled、且 entryPriceHint 是有效正数（>0）的命中，才是后端复核确认买入的票。
+ * 复核失败（unfilled）或老快照无 hint 的命中一律排除，避免盘中误落库未成交候选。
+ * 供 useIntradayRecorder 在 14:55~15:00 盘中窗口即时落库，使 evaluateOvernightEntry 能兑现 hint。
+ */
+export function selectOvernightConfirmedHits(
+  strategy: WinRateSnapshotStrategy | null | undefined,
+): WinRateSnapshotHit[] {
+  if (!strategy || !Array.isArray(strategy.hits) || strategy.hits.length === 0) return [];
+  return strategy.hits.filter(
+    (h) =>
+      h.unfilled !== true &&
+      h.entryPriceHint != null &&
+      Number.isFinite(h.entryPriceHint) &&
+      h.entryPriceHint > 0,
+  );
+}
 
 /** 隔夜复核窗口默认起始（后端 14:55 扫描 / 14:57 复核） */
 export const OVERNIGHT_RECHECK_START_MINS = 14 * 60 + 55;

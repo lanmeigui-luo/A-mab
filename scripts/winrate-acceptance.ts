@@ -73,6 +73,7 @@ import {
   isWithinOvernightMonitorWindow,
   isOvernightFinalMoment,
   evaluateOvernightEntry,
+  selectOvernightConfirmedHits,
 } from '../src/lib/overnight-entry';
 import { normalizeTradePlanHierarchy } from '../src/lib/plan-normalize';
 import type { WinRateRecord, TradeRecord, SellReason, WinRateAnomaly } from '../src/domain/winrate';
@@ -3724,6 +3725,35 @@ function runEquityCurveAssertion() {
 // ════════════════════════════════════════════════════════════════════════════
 function runOvernightAssertion() {
   section('隔夜持股法：14:55 扫描 / 14:57 复核买入');
+
+  // —— 2026-11-30 时序修复：盘中即时落库只挑「14:57 复核确认成交」的候选 ——
+  {
+    const mkHit = (over: Record<string, unknown> = {}) => ({
+      fullCode: 'sh603166', code: '603166', name: '福达股份', price: 11.61,
+      limitUp: { isLimitUp: false }, determinismScore: 90, scoreFactors: null,
+      strategies: [{ id: 'overnight-hold', hitRatio: 0.8 }],
+      tradePlan: { buyLow: 11.55, buyHigh: 11.67, stop: 11.27, target1: 11.96, target2: 12.19 },
+      entryPriceHint: 11.61, entryPriceSource: '14:56_close',
+      ...over,
+    });
+    const strat = {
+      strategyId: 'overnight-hold', strategyName: '隔夜持股法', insufficientHits: false,
+      hits: [
+        mkHit(), // confirmed：有 hint
+        mkHit({ code: '002226', entryPriceHint: 6.18 }), // confirmed：第二只
+        mkHit({ code: '000001', entryPriceHint: undefined, unfilled: true, unfilledReason: '跌出下限' }), // unfilled：排除
+        mkHit({ code: '000002', entryPriceHint: null }), // 老快照无 hint：排除
+        mkHit({ code: '000003', entryPriceHint: 0 }), // 非法 hint：排除
+      ],
+    } as unknown as import('../src/domain/winrate').WinRateSnapshotStrategy;
+    const picked = selectOvernightConfirmedHits(strat);
+    check(picked.length === 2, `隔夜 confirmed 筛选：只落库有有效 hint 的 2 只（实际 ${picked.length}）`);
+    check(picked.every((h) => h.entryPriceHint != null && (h.entryPriceHint as number) > 0), '筛出的候选全部带有效复核价');
+    check(!picked.some((h) => h.unfilled === true), 'unfilled 复核失败候选被排除');
+    check(selectOvernightConfirmedHits(null).length === 0, '无隔夜战法条目 → 空数组');
+    check(selectOvernightConfirmedHits({ ...strat, hits: [] }).length === 0, '隔夜战法零命中 → 空数组');
+  }
+
   const win = ENTRY_WINDOWS.overnight;
   const mk = (over: Partial<WinRateRecord> = {}): WinRateRecord =>
     ({

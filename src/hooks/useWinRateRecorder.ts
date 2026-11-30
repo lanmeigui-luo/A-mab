@@ -67,7 +67,7 @@ import { useWinRateStore, getLiveRecords, applyMinuteResolution, registerMinuteR
 import { isWithinRecordWindow, isWeekday, MARKET_CLOSE_MINS } from '../lib/tradingTime';
 import { dedupeRecords } from '../lib/record-dedupe';
 import { toFullCode } from '../lib/full-code';
-import { isOvernightWindowRecord } from '../lib/overnight-entry';
+import { isOvernightWindowRecord, selectOvernightConfirmedHits } from '../lib/overnight-entry';
 import {
   selectAutoDates, planStrategyMerge, missingSnapshotDates, chunkDates, yieldToUI,
 } from '../lib/winrate-backfill';
@@ -266,6 +266,32 @@ function recordsFromSnapshot(snapshot: WinRateSnapshot, isHistorical: boolean): 
   }
   // 防御：同一快照内若因数据源抖动出现同 (战法, 股票) 重复，入库前按业务键去重。
   return dedupeRecords(created);
+}
+
+/**
+ * 【2026-11-30 隔夜时序修复】从当天快照提取「14:57 复核确认成交」的隔夜候选，转为 open 记录（纯函数）。
+ *
+ * 背景：后端 14:55 扫描 / 14:57 复核已把 confirmed 候选（带 entryPriceHint）写进当天快照，
+ * 但前端旧机制要等 15:05 后 backfillCloseSnapshots 才把快照转记录落库 —— 那时已过 15:00，
+ * useIntradayMonitor 的 isWithinTradingHours() 直接 return，14:57 监控窗口内根本没有记录可判，
+ * 导致「后端复核成功、前端永远待买入」的时序错位（实测 11-30 福达股份）。
+ *
+ * 本函数只挑【有有效 entryPriceHint 且未 unfilled 的隔夜 confirmed 命中】，转成标准 open 记录，
+ * 供 useIntradayMonitor 在 14:55~15:00 盘中窗口即时落库，使 evaluateOvernightEntry 能兑现 hint。
+ * 复核失败（unfilled）不在此落库，由 15:05 backfill 兜底写成 invalid + intraday_unfilled 留痕。
+ * 纯函数（不触碰 store），便于离线验收直接覆盖。
+ */
+export function extractOvernightConfirmedRecords(snap: WinRateSnapshot): WinRateRecord[] {
+  const overnight = (snap.strategies || []).find((s) => s.strategyId === 'overnight-hold');
+  const confirmedHits = selectOvernightConfirmedHits(overnight);
+  if (confirmedHits.length === 0) return [];
+  const partialSnap: WinRateSnapshot = {
+    ...snap,
+    strategies: [{ ...overnight!, hits: confirmedHits }],
+  };
+  return recordsFromSnapshot(partialSnap, false).filter(
+    (r) => r.strategyId === 'overnight-hold' && r.trade.status === 'open',
+  );
 }
 
 /**
@@ -692,13 +718,6 @@ export function useWinRateRecorder() {
     return out;
   }, []);
 
-  /**
-   * 收盘快照补拉（口径 A）：应用打开时，拉取后端已落盘但本地缺失的收盘快照，
-   * 转为 WinRateRecord（priceSource='close'）写入 store，随后由 settleOpenRecords 结算 T+1。
-   * 与 recordStrategy 同等去重：按 (date, strategyId, code) 跳过已存在记录。
-   * 任何网络/解析异常都静默吞掉，绝不阻断应用打开或原结算流程。
-   */
-
 /**
  * 战法级快照回填：每个候选日期都拉快照，按 date:strategyId:code 与本地合并。
  * 覆盖优先级：待买入+intraday_late 才被 close 覆盖；持仓/已平仓/未成交一律保留本地。
@@ -767,6 +786,12 @@ async function backfillByStrategy(
   return out;
 }
 
+  /**
+   * 收盘快照补拉（口径 A）：应用打开时，拉取后端已落盘但本地缺失的收盘快照，
+   * 转为 WinRateRecord（priceSource='close'）写入 store，随后由 settleOpenRecords 结算 T+1。
+   * 与 recordStrategy 同等去重：按 (date, strategyId, code) 跳过已存在记录。
+   * 任何网络/解析异常都静默吞掉，绝不阻断应用打开或原结算流程。
+   */
   const backfillCloseSnapshots = useCallback(async (): Promise<{
     dates: string[]; added: number; snapshotBackfillTriggered: boolean;
   }> => {
