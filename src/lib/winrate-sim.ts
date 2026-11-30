@@ -28,7 +28,8 @@
  *    当日盘中 low/high 发生在买入之前，不能驱动次日 tplus1_*（时间倒错修复）。
  *  - 收盘确认动态规则：盘中固定阈值/双边歧义/盘中单边都未触发时，按当日收盘判
  *    战法专属动态离场（见 dynamicExitReason），按收盘价成交、计入分母。
- *    连板池 / 分时 / 10:00 时点等日K无法复现的条件一律不进引擎，不硬凑。
+ *    连板池 / 封单 / 板块实时资金流等当前无数据源的条件不进引擎，不硬凑；
+ *    分时与 10:00 时点条件已由 1min 分钟线覆盖，盘中监控与日K兜底均可复现。
  *  - 交易日历 = K 线日期序列（本引擎不依赖任何外部日历工具）。
  *
  * 【未成交 → 信号失效(invalid)】
@@ -237,8 +238,8 @@ function volMaAt(dailyK: KlineRow[], idx: number, n: number): number | null {
 
 /**
  * 动态离场（日K尾盘确认制）——只实现日K(OHLCV)能真实判定的条件。
- * 连板池 / 分时 / 10:00 时点 / 封单 / 板块资金流等无法由日K复现，
- * 一律不进引擎，仅在 UI 规则说明里标注「由选股层校验，回测无法复现」。
+ * 连板池 / 封单 / 板块实时资金流等当前无数据源，不进引擎，由选股层在记录日校验；
+ * 分时与 10:00 时点已由 1min 分钟线覆盖，由盘中监控与日K兜底复核，不再列为「无法复现」。
  * 返回 null 表示当日收盘未触发；触发方按收盘价成交、正常计入胜率。
  */
 function dynamicExitReason(
@@ -368,10 +369,10 @@ export function simulateTrade(
 
   // 【盘中实时买入引擎】从入参（重算清空前）读取盘中标记：
   //  - prevMonitorBought：盘中 1min 引擎已真实成交 → 本次结算锁定买入，只推进卖出（防二次买入）
-  //  - prevIntradayUnfilled：盘中 14:50 判未成交的软标记 → 允许日K兜底翻案重判（绝对不漏票）
-  // 老记录无这些字段 → 全部 false / null，走原有买入逻辑，零回归。
+  // 老记录无此字段 → false，走原有买入逻辑，零回归。
+  // 注意：intraday_limit 的日K兜底【不再依赖】盘中 unfilled 软标记——页面未打开 / HMR 丢状态时
+  // 软标记根本不会写入，若仍按开盘价判死就会漏掉「开盘超限、盘中回落进区间」的票。
   const prevMonitorBought = record.trade.monitorBought === true;
-  const prevIntradayUnfilled = record.trade.intradayEntryResolved === 'unfilled';
   const entryStyle = record.entryStyle ?? null;
 
   // 重新模拟：清空旧执行结果，保留 backfilled 标记
@@ -454,15 +455,16 @@ export function simulateTrade(
     }
   }
 
-  // ── B) intraday_limit 日K兜底翻案（决策点 2「绝对不漏票」）──────────────
-  // 盘中 14:50 判未成交，但日K显示收盘前曾跌进买入区间 → 用日内 low/high 复核成交。
-  // 与盘中 evaluateIntradayEntry 共享 buyRangeOverlap / clampToBuyRange，口径唯一、结果一致。
-  // 仅对「盘中软标记 + entryStyle=intraday_limit + 非 t_close 语义」的新记录生效；
-  // instant 按开盘价判定（与日K开盘口径一致，无需翻案），daily_only 本就不参与盘中监控。
-  // 老记录（302 用例）无软标记 → dailyFallbackBuy 恒 null → 走原分支，零回归。
+  // ── B) intraday_limit 全天挂单：日K兜底无条件复核日内极值 ────────────────
+  // 用户拍板：既然已有 1min 盘中监控，非打板战法不得再被「开盘价一次性判定」限制。
+  // 只要买入日日内 low/high 曾与 [buyLow,buyHigh] 有交集，就按区间内价成交（clamp 开盘价），
+  // 与盘中 evaluateIntradayEntry 共享 buyRangeOverlap / clampToBuyRange，口径唯一。
+  // 【关键】不再要求盘中留下 unfilled 软标记：页面未开 / HMR 丢状态时软标记不存在，
+  // 若仍按开盘价判 high_open_unfilled 就会错杀「开盘超限、盘中回落」的票。
+  // instant（首板打板 / 连板晋级）仍按开盘价判定，保持开盘秒买的打板语义；
+  // daily_only 尾盘买入本就不参与盘中监控，不走此处。
   const dailyFallbackBuy =
     !hasLockedEntry &&
-    prevIntradayUnfilled &&
     entryStyle === 'intraday_limit' &&
     buyTiming !== 't_close'
       ? evaluateDailyEntryFallback(

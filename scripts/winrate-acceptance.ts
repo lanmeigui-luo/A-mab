@@ -1575,19 +1575,20 @@ function runDynamicRulesAssertion() {
 }
 
 function runEntryEngineAssertion() {
-  // ── N1. 12 战法 entryStyle 映射（用户拍板：与 buyTiming 互补、不取代）──
-  section('盘中买入引擎 N1：12 战法 entryStyle 映射（与 buyTiming 互补、不取代）');
+  // ── N1. 12 战法 entryStyle 映射（与 buyTiming 互补、不取代）──
+  // 用户最新拍板：instant 仅保留首板打板 / 连板晋级纯打板，其余非尾盘战法一律 intraday_limit。
+  section('盘中买入引擎 N1：12 战法 entryStyle 映射（纯打板 instant / 其余全天候挂单）');
   {
     const EXPECT: Record<string, string> = {
       'first-board': 'instant',
       'board-advance': 'instant',
       'trend-break': 'intraday_limit',
       'ma-bull': 'intraday_limit',
-      'dragon': 'instant',
+      'dragon': 'intraday_limit',
       'pullback-buy': 'intraday_limit',
       'dragon-return': 'intraday_limit',
       'oversold-bounce': 'intraday_limit',
-      'ultra-short': 'instant',
+      'ultra-short': 'intraday_limit',
       'volume-price-up': 'intraday_limit',
       'overnight-hold': 'daily_only',
       'event': 'daily_only',
@@ -1791,6 +1792,66 @@ function runEntryEngineAssertion() {
       r3.buyPrice === 10.2 && r3.sellDate === '2026-01-03',
       '老记录（无新字段）按原 buyTiming 结算，零回归',
     );
+  }
+}
+
+function runFullDayEntryAssertion() {
+  section('全天挂单 F1：开盘超限但盘中回落 → 必须成交（无盘中软标记也成立）');
+  {
+    const base = { date: '2026-01-01', buyLow: 90, buyHigh: 100, stop: 85, target1: 120, target2: 130 };
+    const daily = [
+      ...HIST,
+      k('2026-01-01', 100, 100, 100, 100),
+      k('2026-01-02', 110, 111, 95, 108), // 开盘 110 > 买高 100，10:00 跌回 95
+      k('2026-01-03', 118, 119, 115, 117),
+    ];
+    const rec = makeRec(base);
+    rec.buyTiming = 't_next_open';
+    rec.entryStyle = 'intraday_limit';
+    rec.entryTargetDate = '2026-01-02';
+    // 故意不写 intradayEntryResolved：模拟页面未打开 / HMR 丢状态导致软标记缺失
+    const trade = simulateTrade(rec, daily).trade;
+    check(trade.buyPrice === 100, '开盘 110 超买高 100、日内跌回 95 → clamp 到 100 成交');
+    check(!(trade.anomalies as string[]).includes('high_open_unfilled'), '不再误判 high_open_unfilled');
+    check(trade.entrySource === 'daily_k', '来源标记 daily_k');
+    check(trade.buyDate === '2026-01-02' && trade.status !== 'invalid', '买入日正确且不再落成未成交');
+
+    // 同一行情在 1min 监控链路：10:00 那根必须触发买入
+    const bars: MinuteBar[] = [
+      { date: '2026-01-02 09:30:00', open: 110, high: 111, low: 109, close: 110 },
+      { date: '2026-01-02 10:00:00', open: 95, high: 96, low: 94, close: 95 },
+    ];
+    const dec = evaluateIntradayEntry(bars, { buyLow: 90, buyHigh: 100, stop: 85 }, 'intraday_limit');
+    check(
+      dec.kind === 'bought' && dec.buyPrice === 95 && dec.barDate === '2026-01-02 10:00:00',
+      '1min 监控：10:00 跌回区间 → 立刻买入，不卡在待买入',
+    );
+  }
+
+  section('全天挂单 F2：纯打板保留 instant，其余非尾盘战法全部全天候挂单');
+  {
+    check(WINRATE_STRATEGY_CONFIG['first-board'].entryStyle === 'instant', '首板打板 → instant（开盘秒买）');
+    check(WINRATE_STRATEGY_CONFIG['board-advance'].entryStyle === 'instant', '连板晋级 → instant（开盘秒买）');
+    for (const id of [
+      'trend-break', 'ma-bull', 'dragon', 'pullback-buy',
+      'dragon-return', 'oversold-bounce', 'ultra-short', 'volume-price-up',
+    ]) {
+      check(WINRATE_STRATEGY_CONFIG[id].entryStyle === 'intraday_limit', `${id} → intraday_limit`);
+    }
+    check(WINRATE_STRATEGY_CONFIG['overnight-hold'].entryStyle === 'daily_only', '隔夜持股法 → daily_only');
+  }
+
+  section('全天挂单 F3：回测边界文案与代码不再宣称分时/10:00 无法复现');
+  {
+    const modal = fs.readFileSync('src/components/WinRateTradeDetailModal.tsx', 'utf8');
+    check(!modal.includes('日K回测无法复现'), 'UI 已删除「日K回测无法复现」');
+    check(!modal.includes('不进引擎'), 'UI 已删除「不进引擎」');
+    check(modal.includes('1 分钟线') && modal.includes('10:00 时点'), 'UI 说明分时/10:00 已由 1min 覆盖');
+    check(modal.includes('板块实时资金流'), '仅保留真正无数据源的说明');
+
+    const sim = fs.readFileSync('src/lib/winrate-sim.ts', 'utf8');
+    const seg = sim.slice(sim.indexOf('const dailyFallbackBuy ='), sim.indexOf('// ── 未成交判定'));
+    check(!seg.includes('prevIntradayUnfilled'), '日K兜底复核不再依赖盘中 unfilled 软标记');
   }
 }
 
@@ -2971,6 +3032,7 @@ async function main() {
   await runMinuteAssertions();
   runMinuteStatsAssertion();
   runEntryEngineAssertion();
+  runFullDayEntryAssertion();
   runPlaceholderAssertion();
   runFullCodeAssertion();
   runEntryPriceHintAssertion();

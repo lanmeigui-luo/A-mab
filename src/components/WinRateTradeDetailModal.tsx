@@ -517,7 +517,7 @@ export function WinRateTradeDetailModal({
                 <div className="wr-rule-row muted">
                   <span>回测边界</span>
                   <span>
-                    连板池 / 分时 / 封单 / 板块资金流 / 10:00 时点等条件由选股层在记录日校验，日K回测无法复现，不进引擎；标注「（日K近似）」的离场为日K收盘价判定近似。
+                    连板池 / 封单 / 板块实时资金流等数据当前未接入，由选股层在记录日校验；分时与 10:00 时点条件已接入 1 分钟线，可在盘中监控与日K复核中复现。标注「（日K近似）」的离场为日K收盘价判定近似。
                   </span>
                 </div>
               </div>

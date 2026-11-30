@@ -217,10 +217,11 @@ export function evaluateIntradayEntry(
 
 /**
  * 日K兜底买入复核（与 evaluateIntradayEntry 共享 buyRangeOverlap / clampToBuyRange，口径唯一）。
- * 仅对「盘中 14:50 判未成交（软标记）+ entryStyle=intraday_limit」的记录启用：
- * 用当日日K的 low/high 复核是否曾进入买入区间；进过 → 判定买入（翻案，保证「绝对不漏票」）。
- * 返回 null = 未进入（保持原未成交判定，交 simulateTrade 原逻辑处理）。
- * instant / daily_only 不走此处：instant 按开盘价判定（9:30 与日K开盘口径一致，无需翻案），
+ * 对「entryStyle=intraday_limit + 非 t_close」的记录【无条件】启用，不再要求盘中 unfilled 软标记：
+ * 用买入日日内 low/high 复核是否曾进入买入区间；进过 → 判定买入，
+ * 保证「开盘超限、盘中回落进区间」的票不被日K开盘价判死（绝对不漏票）。
+ * 返回 null = 全天未进入（交 simulateTrade 按开盘价原逻辑处理未成交）。
+ * instant（首板打板 / 连板晋级）/ daily_only 不走此处：instant 按开盘价判定以保持开盘秒买语义，
  * daily_only 尾盘买入本就不参与盘中监控。
  */
 export function evaluateDailyEntryFallback(

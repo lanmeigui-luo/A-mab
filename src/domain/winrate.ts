@@ -61,7 +61,8 @@ export const ENTRY_STYLE_LABELS: Record<EntryStyle, string> = {
  *  - 盘中单边：low≤stop→stop_loss；high≥target2→target2；high≥target1→target1（按对应价成交）。
  *  - 收盘确认动态规则（v-dynamic-exit 起）：以上均未触发时，按当日收盘价判战法专属动态离场
  *    （断板/破均线/反弹衰竭/走弱/量价背离/隔夜清仓等），按收盘价成交、正常计入胜率。
- *    仅实现日K(OHLCV)可判定条件；连板池/分时/10:00 时点等无法复现的条件不进引擎。
+ *    仅实现日K(OHLCV)可判定条件；连板池/封单/板块实时资金流等无数据源的条件不进引擎，
+ *    分时与 10:00 时点已由 1min 分钟线覆盖，可由盘中监控与日K兜底复现。
  */
 export type SellReason =
   | 'target1' // 触及目标一（盘中单边）

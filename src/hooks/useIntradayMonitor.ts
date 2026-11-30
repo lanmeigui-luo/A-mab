@@ -11,8 +11,10 @@
  * ── 盘中实时买入引擎（本轮新增）────────────────────────────────────────
  *  4. 买入监控：状态为「待买入」（status=open 且 buyPrice==null，沿用既有语义、不新增 pending）
  *     且 entryTargetDate === today 的记录，按 entryStyle 盘中判定：
- *       · instant：9:30 第一分钟按开盘价一次性判定（高开超限 / 一字板 / 低开 → 未成交）；
- *       · intraday_limit：盘中每分钟检查价格是否进入 [buyLow,buyHigh]，落入即模拟买入；
+ *       · instant（仅首板打板 / 连板晋级等纯打板）：9:30 第一分钟按开盘价一次性判定
+ *         （高开超限 / 一字板 / 低开 → 未成交）；错过开盘即失去打板意义。
+ *       · intraday_limit（其余所有非尾盘战法）：盘中每分钟检查价格是否进入 [buyLow,buyHigh]，
+ *         落入即模拟买入；开盘超限也绝不放弃，全天候挂单到 14:50。
  *       · daily_only（隔夜持股）：完全不参与，只交日K结算。
  *  5. 状态流转：待买入 → 持仓中（盘中 bought）→ 未成交（软标记，14:50 闸门）。
  *     「未成交」绝不落成终态 status='invalid'：settleOpenRecords 只处理 open，标 invalid
