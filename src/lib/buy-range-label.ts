@@ -5,7 +5,8 @@
  *  1) t_close 战法当日封板涨停：buyBlockedByLimitUp=true，区间为 null → 当日无法买入；
  *  2) 未命中可用战法 / 数据不足：buyBasis 写明缺口。
  * 2026-11-30 起，t_next_open / t_close_or_next_open 战法记录日封板**不再置空区间**，
- * 而是以涨停价为基准生成次日区间，并标 limitUpNextSession=true：
+ * 而是沿用各战法原本的买入公式（以涨停价为基准，各自引用 MA5/MA10/ATR/前高/防守线）
+ * 生成次日区间，并标 limitUpNextSession=true；绝不再一刀切 [涨停价, 涨停价×1.03]。
  * 此时 buyBlockedByLimitUp 仍为 true（仅表示记录日买不到），但不能显示成「无法买入」。
  * 前端过去只显示 '—'，用户看不懂。这里统一转成明确文案 + 告警色调。
  */

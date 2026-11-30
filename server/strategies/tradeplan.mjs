@@ -270,23 +270,31 @@ export function buildTradePlan({ ind, snap, strategyIds = [] } = {}) {
     }
   }
 
-  // 涨停状态：按买入时机分流（2026-11-30「旋极信息」事故）
+  // 涨停状态：按买入时机分流（2026-11-30「旋极信息」事故 + 同日「区间一刀切」修正）
   // - t_close：记录日尾盘买，封板即当日无法成交 → 区间置空；
-  // - t_next_open / t_close_or_next_open：封板只说明记录日买不到，次日仍是合法买入日，
-  //   必须以涨停价为基准给出次日区间，否则下游 isPlanTradable 因缺 buyLow/buyHigh 直接放弃监控。
-  //   止损/目标继续保留并按涨停价基准计算，交由 1min 监控判定次日能否高开/回踩介入。
+  // - t_next_open / t_close_or_next_open：封板只说明记录日买不到，次日仍是合法买入日。
+  //   次日区间【沿用上方 switch 中各战法按自身公式算出的结果】——那些公式本就以 price
+  //   （记录日收盘=涨停价）为基准，并各自引用 MA5 / MA10 / ATR / 前高 / 涨停前防守线：
+  //     超短线      = 涨停价 ×1.01 ~ ×1.03（竞价高开 1%~3%）
+  //     首板/连板   = 涨停价 ×0.99 ~ ×1.02（平开至高开 2%）
+  //     趋势突破/均线多头 = MA5 ~ 涨停价 ×1.01（趋势不追高）
+  //     低吸回踩    = MA10 ×0.98 ~ ×1.02（回踩支撑）
+  //     龙回头      = 涨停前收盘 ×1.03 防守线 ~ 涨停价 ×1.02
+  //   绝不再统一覆盖成 [涨停价, 涨停价×1.03]——那会让所有战法共用一个错误上限，
+  //   违背「按战法真实规则计算」的核心原则。
+  //   指标缺失导致原公式算不出区间时保持 null，由 buyBasis 说明，不硬凑涨停价百分比。
   let limitUpNextSession = false;
   if (limitUp) {
     if (buyTiming === 't_close') {
       buyLow = null;
       buyHigh = null;
       buyBasis = '当日封板涨停，无法买入（本战法仅记录日尾盘介入）';
-    } else {
+    } else if (buyLow != null && buyHigh != null) {
       limitUpNextSession = true;
-      const base = price; // 记录日收盘即封板价，作为次日区间基准
-      buyLow = r2(base);
-      buyHigh = r2(base * 1.03);
-      buyBasis = `记录日封板，计划次日介入：以涨停基准价 ${r2(base)} 为下限，次日高开 0~3%（上限 ${r2(base * 1.03)}）区间内由 1min 监控判定`;
+      buyBasis = `记录日封板，计划次日介入（按战法原区间）：${buyBasis}；以涨停基准价 ${r2(price)} 为参照，交 1min 监控判定`;
+    } else {
+      // 原战法关键指标缺失（如低吸回踩缺 MA10）：保持残缺，不硬凑涨停价×1.03
+      buyBasis = `记录日封板，但${buyBasis || '关键指标缺失，无法给出次日区间'}；缺指标不硬凑区间`;
     }
   }
 

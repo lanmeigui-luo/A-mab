@@ -39,6 +39,7 @@ import { normalizeClosedTrade, shouldShowIntradayUnfilled, isClosedWithSell } fr
 import { floatingReturnPct } from '../src/lib/floating-return';
 import { paginate } from '../src/lib/paginate';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
 import { matchesToolbarFilters, filterByToolbar } from '../src/lib/record-filters';
 import { intradayVolumeColor, setColorBlindMode } from '../src/lib/market-colors';
 import { friendlyMarketError, countBreadth, canUseStale, MARKET_FETCH_FAILED_TEXT } from '../src/lib/market-fallback';
@@ -2681,7 +2682,9 @@ function runLimitUpTimingAssertion() {
     check(tp.includes("'pullback-buy': 't_close_or_next_open'"), '低吸回踩 = 收盘优先、买不到顺延次日');
     check(tp.includes("if (buyTiming === 't_close') {"), '涨停分支按 t_close 单独处理');
     check(tp.includes('limitUpNextSession = true'), '次日介入型涨停有显式标记');
-    check(tp.includes('buyHigh = r2(base * 1.03)'), '次日区间上限 = 涨停基准价 ×1.03');
+    check(!tp.includes('buyHigh = r2(base * 1.03)'), '不再一刀切：涨停次日区间不再统一 ×1.03');
+    check(tp.includes('按战法原区间'), '次日区间沿用各战法原公式并标注');
+    check(tp.includes('缺指标不硬凑区间'), '指标缺失保持 null，不硬凑涨停价百分比');
     check(tp.includes('buyTiming,'), '计划下发 buyTiming 字段');
     check(tp.includes('limitUpNextSession,'), '计划下发 limitUpNextSession 字段');
   }
@@ -2755,6 +2758,78 @@ function runLimitUpTimingAssertion() {
     check(ss.includes('tp.buyLow != null && tp.buyHigh != null'),
           '策略页先判区间、再判封板');
     check(ss.includes('（次日介入）'), '策略页标注次日介入');
+  }
+}
+
+// ───────── 封板次日区间按战法原公式重算（2026-11-30「一刀切 ×1.03」修正） ─────────
+async function runLimitUpPerStrategyAssertion() {
+  section('封板次日区间 P1：各战法沿用自身公式，不一刀切 ×1.03');
+  // TS CommonJS 会把 import() 转成 require()（无法加载 ESM）；用 new Function 绕过，直接调真实后端模块。
+  const importEsm = new Function('specifier', 'return import(specifier);') as (s: string) => Promise<any>;
+  const mod = await importEsm(pathToFileURL(path.resolve('server/strategies/tradeplan.mjs')).href);
+  const buildTradePlan = mod.buildTradePlan as (arg: any) => any;
+
+  const PRICE = 10; // 记录日涨停收盘价 = 涨停价
+  const ind: any = {
+    close: PRICE,
+    prev: { close: 9.1, low: 9.0, high: 9.2 },
+    ma5: 9.5,
+    ma10: 9.2,
+    ma20: 9.0,
+    atr14: { atr: 0.3 },
+    high30: 10.5,
+    low30: 8.5,
+    dragon: { prevLimitBase: 8.5, prevLimitPrice: 9.3 },
+    bars: 80,
+  };
+  const snap: any = {
+    price: PRICE,
+    changePct: 10,
+    code: '600000',
+    limitUp: { isLimitUp: true, threshold: 9.8, limitType: '10%' },
+  };
+  const near = (a: number | null | undefined, b: number, label: string) =>
+    check(a != null && Math.abs(a - b) <= 0.02, `${label}（期望≈${b.toFixed(2)}，实际 ${a}）`);
+
+  // [战法, 说明, buyLow 期望, buyHigh 期望] —— 全部沿各自公式，非统一 ×1.03
+  const cases: Array<[string, string, number, number]> = [
+    ['ultra-short',     '超短线=涨停价高开1%~3%',      10 * 1.01, 10 * 1.03],
+    ['first-board',     '首板打板=涨停价×0.99~1.02',   10 * 0.99, 10 * 1.02],
+    ['board-advance',   '连板晋级=涨停价×0.99~1.02',   10 * 0.99, 10 * 1.02],
+    ['trend-break',     '趋势突破=MA5~涨停价×1.01',     9.5,       10 * 1.01],
+    ['ma-bull',         '均线多头=MA5~涨停价×1.01',     9.5,       10 * 1.01],
+    ['pullback-buy',    '低吸回踩=MA10×0.98~1.02',      9.2 * 0.98, 9.2 * 1.02],
+    ['dragon-return',   '龙回头=防守线~涨停价×1.02',    8.5 * 1.03, 10 * 1.02],
+    ['oversold-bounce', '超跌反弹=涨停价×0.98~1.02',    10 * 0.98, 10 * 1.02],
+    ['dragon',          '龙头=MA5~涨停价×1.02',         9.5,       10 * 1.02],
+    ['volume-price-up', '量价齐升=涨停价×0.99~1.01',    10 * 0.99, 10 * 1.01],
+  ];
+  for (const [id, label, lo, hi] of cases) {
+    const plan = buildTradePlan({ ind, snap, strategyIds: [id] });
+    check(plan.limitUpNextSession === true, `${label}｜标记次日介入`);
+    near(plan.buyLow, lo, `${label}｜下限`);
+    near(plan.buyHigh, hi, `${label}｜上限`);
+    check(typeof plan.buyBasis === 'string' && plan.buyBasis.includes('按战法原区间'),
+          `${label}｜依据保留原战法口径`);
+  }
+
+  section('封板次日区间 P2：t_close 涨停置空；指标缺失不硬凑');
+  {
+    const over = buildTradePlan({ ind, snap, strategyIds: ['overnight-hold'] });
+    check(over.buyLow === null && over.buyHigh === null, '隔夜持股（t_close）涨停当日仍置空区间');
+    check(over.limitUpNextSession === false, 't_close 不标记次日介入');
+    const noMa10 = buildTradePlan({ ind: { ...ind, ma10: null }, snap, strategyIds: ['pullback-buy'] });
+    check(noMa10.buyLow === null && noMa10.buyHigh === null, '低吸回踩缺 MA10 → 不硬凑涨停价×1.03');
+    check((noMa10.buyBasis || '').includes('不硬凑'), '缺指标时标注不硬凑');
+  }
+
+  section('封板次日区间 P3：非涨停日各战法公式零回归');
+  {
+    const normalSnap = { ...snap, price: 9.5, changePct: 4, limitUp: { isLimitUp: false } };
+    const before = buildTradePlan({ ind, snap: normalSnap, strategyIds: ['trend-break'] });
+    near(before.buyLow, 9.5, '非涨停日趋势突破下限不变');
+    near(before.buyHigh, 9.5 * 1.01, '非涨停日趋势突破上限不变');
+    check(before.limitUpNextSession === false, '非涨停日不标记次日介入');
   }
 }
 
@@ -3334,6 +3409,7 @@ async function main() {
   runT1AndPlanAssertion();
   runBuyRangeLabelAssertion();
   runLimitUpTimingAssertion();
+  await runLimitUpPerStrategyAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();
