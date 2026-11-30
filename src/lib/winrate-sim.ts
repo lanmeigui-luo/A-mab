@@ -310,11 +310,27 @@ function dynamicExitReason(
 }
 
 /**
+ * 【2026-11-30 收盘兜底】记录是否带有「当日 14:57 收盘复核」的明确结论。
+ *  - entryPriceHint：14:57 分钟线复核确认的有效成交价（>0）；
+ *  - intraday_unfilled：14:57 复核已判定未成交（价格越界 / 停牌），终态 invalid。
+ * 两者都意味着买入价/未成交已由复核价确定，不再依赖「记录日之后的新 K 定稿」——
+ * 这正是放宽 canSettleRecord buyIdx+1 守卫的前提：盘中价冒充收盘价的风险已被复核价消除。
+ * 纯函数（不触碰 store / API），便于离线验收直接覆盖。
+ */
+export function hasCloseReviewConclusion(record: WinRateRecord): boolean {
+  const hint = record.entryPriceHint;
+  if (hint != null && Number.isFinite(hint) && hint > 0) return true;
+  return Array.isArray(record.trade?.anomalies) && record.trade.anomalies.includes('intraday_unfilled');
+}
+
+/**
  * 结算推进判定（recorder 守卫，纯函数便于离线验收）。
  *  - 候选买入日 K 未产生 → false，保持「已记录/待买入」。
  *  - t_close / t_close_or_next_open：优先尝试日 = 记录日，记录窗口（14:50-15:00）内该 K
  *    可能仍是盘中快照，需等记录日之后出现新 K 才视为收盘定稿，避免用盘中价冒充收盘价。
  *    （混合时机若顺延，这根"新 K"也正好是次日买入日，必须存在。）
+ *  - 【2026-11-30 放宽】t_close 若带收盘复核结论（entryPriceHint / unfilled），买入价来自
+ *    14:57 复核价而非「次日新 K 定稿」，无需等 buyIdx+1，当晚 backfill 后即可结算。
  *  - t_next_open：买入日 K 一旦存在即为完整收盘日 K，**即使其后的 T+1 卖出日 K 未产生也允许结算**。
  *    simulateTrade 在 tPlus1SellDate == null 时会返回 open 并保留 buyPrice（不标 data_missing），
  *    因此买入日收盘即可落盘买入价，记录当天即可从「待买入」迁移到「持仓中」。
@@ -324,6 +340,8 @@ export function canSettleRecord(record: WinRateRecord, dailyK: KlineRow[]): bool
   const buyTiming: BuyTiming = record.buyTiming ?? 't_next_open';
   const buyIdx = locateBuyDayIndex(record, dailyK);
   if (buyIdx < 0) return false;
+  // 【2026-11-30 收盘兜底】t_close + 已有 14:57 复核结论 → 买入价已定（非盘中价冒充），放行结算。
+  if (buyTiming === 't_close' && hasCloseReviewConclusion(record)) return true;
   if (prefersCloseToday(buyTiming) && buyIdx + 1 >= dailyK.length) return false;
   return true;
 }
@@ -375,6 +393,10 @@ export function simulateTrade(
   // 软标记根本不会写入，若仍按开盘价判死就会漏掉「开盘超限、盘中回落进区间」的票。
   const prevMonitorBought = record.trade.monitorBought === true;
   const entryStyle = record.entryStyle ?? null;
+  // 【2026-11-30 收盘兜底】14:57 复核已判未成交（入参 anomaly 带 intraday_unfilled）。
+  // 必须在下方清空 anomalies 之前捕获，重算时不得用日K收盘价把「复核未成交」翻案成买入。
+  const hadReviewUnfilled = Array.isArray(record.trade?.anomalies)
+    && record.trade.anomalies.includes('intraday_unfilled');
   // 【分层买入时间窗口】老记录快照缺失时按 strategyId 反查配置兜底；仍无配置则不限制（零回归）。
   const entryWindow = record.entryTimeWindow ?? getWinRateConfig(record.strategyId)?.entryTimeWindow ?? null;
 
@@ -513,6 +535,17 @@ export function simulateTrade(
     // 【方案 D】14:57 复核价存在即视为「收盘前已成交」，封板判定不再适用
     const hintRaw = record.entryPriceHint;
     const hintApplied = hintRaw != null && Number.isFinite(hintRaw) && hintRaw > 0;
+    // 【2026-11-30 收盘兜底】快照已明确标记 14:57 复核未成交、且无有效复核价 →
+    // 直接判 invalid（终态未成交），不用日K收盘价翻案买入。有 hint 时以 hint 为准（复核确认成交）。
+    if (hadReviewUnfilled && !hintApplied) {
+      trade.status = 'invalid';
+      trade.buyDate = buyDate;
+      trade.invalidDate = buyDate;
+      trade.buyPrice = null;
+      trade.sellReason = 'unknown';
+      trade.anomalies = ['intraday_unfilled'];
+      return { trade, tPlus1SellDate: null };
+    }
     // 与混合时机前置判定共用 sealedLimitUpAt，保证「记录日封板」判据唯一。
     // 只有纯 t_close（或降解为 t_close 且确实未封板）会走到这里；混合时机封板时已顺延，不会进入本分支。
     if (!hintApplied && !skipLimitUpCheck && sealedLimitUpAt(buyDayK, dailyK[buyIdx - 1], code, isST)) {

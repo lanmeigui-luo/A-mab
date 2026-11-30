@@ -10,7 +10,7 @@
  *  - 歧义排除率统计断言
  *  - tradeTriggerPrice / tradeRuleNote 辅助函数
  */
-import { simulateTrade, locateBuyDayIndex, canSettleRecord } from '../src/lib/winrate-sim';
+import { simulateTrade, locateBuyDayIndex, canSettleRecord, hasCloseReviewConclusion } from '../src/lib/winrate-sim';
 import { computeWinRateStats } from '../src/lib/winrate-stats';
 import {
   tradeTriggerPrice,
@@ -2110,6 +2110,96 @@ function runEntryPriceHintAssertion() {
   }
 }
 
+// ───────── 收盘兜底结算：隔夜 t_close 带复核结论当晚即结算（C1-C5） ─────────
+function runCloseSettleFallbackAssertion() {
+  const plan = { buyLow: 10, buyHigh: 10.5, stop: 9, target1: 11, target2: 12 };
+  const recDayOnly = [...HIST, k('2026-01-01', 10.0, 10.4, 9.9, 10.3)]; // 记录日=最后一根K，收盘10.3
+
+  section('收盘兜底 C1：hasCloseReviewConclusion 识别复核结论（纯函数）');
+  {
+    const withHint = makeRec({ date: '2026-01-01', ...plan });
+    withHint.buyTiming = 't_close';
+    withHint.entryPriceHint = 10.2;
+    check(hasCloseReviewConclusion(withHint) === true, '有效 hint → true');
+
+    const hintZero = makeRec({ date: '2026-01-01', ...plan });
+    hintZero.buyTiming = 't_close';
+    hintZero.entryPriceHint = 0;
+    check(hasCloseReviewConclusion(hintZero) === false, 'hint=0 → false');
+
+    const unfilled = makeRec({ date: '2026-01-01', ...plan });
+    unfilled.buyTiming = 't_close';
+    unfilled.trade.anomalies = ['intraday_unfilled'];
+    check(hasCloseReviewConclusion(unfilled) === true, 'intraday_unfilled → true');
+
+    const plain = makeRec({ date: '2026-01-01', ...plan });
+    plain.buyTiming = 't_close';
+    check(hasCloseReviewConclusion(plain) === false, '无 hint 无 unfilled → false（老数据零回归）');
+  }
+
+  section('收盘兜底 C2：t_close 带 hint、仅记录日 K → canSettleRecord 放行（不再等次日 K）');
+  {
+    const r = makeRec({ date: '2026-01-01', ...plan });
+    r.buyTiming = 't_close';
+    r.entryPriceHint = 10.2;
+    check(canSettleRecord(r, recDayOnly) === true, '有 hint → true（旧守卫在此误判 false 卡死）');
+  }
+
+  section('收盘兜底 C3：t_close 带 unfilled、仅记录日 K → 放行结算以落终态');
+  {
+    const r = makeRec({ date: '2026-01-01', ...plan });
+    r.buyTiming = 't_close';
+    r.trade.anomalies = ['intraday_unfilled'];
+    check(canSettleRecord(r, recDayOnly) === true, '有 unfilled → true');
+  }
+
+  section('收盘兜底 C4：t_close 无复核结论、仅记录日 K → 仍 false（H4 盘中快照保护零回归）');
+  {
+    const r = makeRec({ date: '2026-01-01', ...plan });
+    r.buyTiming = 't_close';
+    check(canSettleRecord(r, recDayOnly) === false, '无结论 → 保持 false（避免盘中价冒充收盘价）');
+  }
+
+  section('收盘兜底 C5：带 hint 当晚 simulateTrade 落 buyPrice；带 unfilled 落 invalid');
+  {
+    const withHint = makeRec({ date: '2026-01-01', ...plan });
+    withHint.buyTiming = 't_close';
+    withHint.entryPriceHint = 10.2;
+    const t1 = simulateTrade(withHint, recDayOnly).trade;
+    check(t1.status === 'open', `有 hint → status=open 持仓中（实际: ${t1.status}）`);
+    check(t1.buyPrice === 10.2, `有 hint → buyPrice=10.2 复核价（实际: ${t1.buyPrice}）`);
+    check(t1.buyDate === '2026-01-01', '买入日=记录日');
+
+    const unfilled = makeRec({ date: '2026-01-01', ...plan });
+    unfilled.buyTiming = 't_close';
+    unfilled.trade.anomalies = ['intraday_unfilled'];
+    const t2 = simulateTrade(unfilled, recDayOnly).trade;
+    check(t2.status === 'invalid', `有 unfilled → status=invalid（实际: ${t2.status}）`);
+    check(t2.anomalies.includes('intraday_unfilled'), 'anomaly=intraday_unfilled 保留终态');
+    check(t2.buyPrice === null, '未成交 buyPrice=null');
+
+    // 有 hint 优先于 unfilled（复核确认成交），不被翻案成未成交
+    const both = makeRec({ date: '2026-01-01', ...plan });
+    both.buyTiming = 't_close';
+    both.entryPriceHint = 10.2;
+    both.trade.anomalies = ['intraday_unfilled'];
+    const t3 = simulateTrade(both, recDayOnly).trade;
+    check(t3.status === 'open' && t3.buyPrice === 10.2, 'hint 优先于 unfilled（复核确认成交）');
+  }
+
+  section('收盘兜底 C6：接线静态断言（守卫放宽 + 结算触发链）');
+  {
+    const sim = fs.readFileSync('src/lib/winrate-sim.ts', 'utf8');
+    const guard = sim.slice(sim.indexOf('export function canSettleRecord'), sim.indexOf('/** 深拷贝入参 trade'));
+    check(guard.includes("buyTiming === 't_close' && hasCloseReviewConclusion(record)"), '守卫含复核结论放宽分支');
+    check(guard.includes('hasCloseReviewConclusion'), '守卫调用 hasCloseReviewConclusion 纯函数');
+    const recSrc = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+    const backfillIdx = recSrc.indexOf('const backfillCloseSnapshots');
+    const settleIdx = recSrc.indexOf('report.settle = await settleOpenRecords()');
+    check(backfillIdx >= 0 && settleIdx > backfillIdx, 'runDailyCycle 在 backfill 之后调用 settleOpenRecords');
+  }
+}
+
 function runSnapshotCompletenessAssertion() {
   section('快照完整性 F1：源码防回归（完整性判定而非文件存在）');
   const src = fs.readFileSync('server/winrateSnapshot.mjs', 'utf8');
@@ -3226,6 +3316,7 @@ async function main() {
   runPlaceholderAssertion();
   runFullCodeAssertion();
   runEntryPriceHintAssertion();
+  runCloseSettleFallbackAssertion();
   runSnapshotCompletenessAssertion();
   runSnapshotCompletenessLogicAssertion();
   runRecordDedupeAssertion();
