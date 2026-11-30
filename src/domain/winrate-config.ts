@@ -85,7 +85,7 @@ function parseHoldDays(holding: string): HoldDays | null {
  *  - BOARD：首板打板 / 连板晋级，早盘 09:30-10:30 打板，下午直接作废。
  *  - ULTRA_SHORT：超短线，09:30-10:00 早盘定生死，过时作废。
  *  - ALL_DAY：其余非打板战法，09:30-14:50 全天挂单，留 10 分钟尾盘结算。
- *  - OVERNIGHT：隔夜持股法，14:55 扫描选股 / 14:57 分钟线复核买入（daily_only，不参与盘中监控买入）。
+ *  - OVERNIGHT：隔夜持股法，14:55 扫描选股 / 14:57 分钟线复核买入（daily_only，由盘中监控直接兑现复核价）。
  */
 export const ENTRY_WINDOWS = {
   board: { start: '09:30', end: '10:30', mode: 'intraday', note: '早盘打板，下午作废' },

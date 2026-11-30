@@ -68,6 +68,12 @@ import {
 } from '../src/lib/plan-overlay';
 import { TRADE_RULE_VERSION, WINRATE_STRATEGY_CONFIG, ENTRY_WINDOWS, getEntryTimeWindow } from '../src/domain/winrate-config';
 import { isWithinEntryTimeWindow, isFullDayEntryWindow } from '../src/lib/tradingTime';
+import {
+  isOvernightWindowRecord,
+  isWithinOvernightMonitorWindow,
+  isOvernightFinalMoment,
+  evaluateOvernightEntry,
+} from '../src/lib/overnight-entry';
 import { normalizeTradePlanHierarchy } from '../src/lib/plan-normalize';
 import type { WinRateRecord, TradeRecord, SellReason, WinRateAnomaly } from '../src/domain/winrate';
 import type { KlineRow } from '../src/domain/types';
@@ -3251,6 +3257,7 @@ async function main() {
   runImportSafeAssertion();
   runBackfillSettleAssertion();
   runEquityCurveAssertion();
+  runOvernightAssertion();
 
   console.log(`\n──────── 结果 ────────`);
   console.log(`通过 ${passed} / ${passed + failed}`);
@@ -3710,4 +3717,87 @@ function runEquityCurveAssertion() {
     check(chart.includes('((d - minMs) / (maxMs - minMs)) * plotW'), 'X 轴按真实日期比例映射');
     check(chart.includes('!p.synthetic'), '补平点不画 hover 圆点');
   }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// 隔夜持股法 14:55 扫描 / 14:57 复核兑现（2026-11-30 退化修复）
+// ════════════════════════════════════════════════════════════════════════════
+function runOvernightAssertion() {
+  section('隔夜持股法：14:55 扫描 / 14:57 复核买入');
+  const win = ENTRY_WINDOWS.overnight;
+  const mk = (over: Partial<WinRateRecord> = {}): WinRateRecord =>
+    ({
+      id: 'ov-1',
+      date: '2026-11-30',
+      strategyId: 'overnight-hold',
+      entryStyle: 'daily_only',
+      entryTimeWindow: win,
+      buyLow: 10,
+      buyHigh: 11,
+      entryPriceHint: null,
+      ...over,
+    } as unknown as WinRateRecord);
+  const bars = [
+    { date: '2026-11-30 14:55:00', open: 10.5, high: 10.6, low: 10.4, close: 10.5 },
+    { date: '2026-11-30 14:57:00', open: 10.5, high: 10.8, low: 10.4, close: 10.6 },
+  ];
+
+  // —— 识别：只认隔夜尾盘窗口，绝不误伤普通战法 / 未接入事件驱动 ——
+  check(isOvernightWindowRecord(mk()), '隔夜窗口记录被正确识别');
+  check(
+    !isOvernightWindowRecord({ strategyId: 'event', entryStyle: 'daily_only', entryTimeWindow: null } as unknown as WinRateRecord),
+    '未接入的 event 战法不纳入监控（避免噪声）',
+  );
+  check(
+    !isOvernightWindowRecord({ strategyId: 'ma-bull', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.allDay } as unknown as WinRateRecord),
+    '普通全天挂单战法不误判为隔夜',
+  );
+
+  // —— 时间窗口：14:55 ~ 15:00 可处理，14:57 起才允许最终判未成交 ——
+  check(!isWithinOvernightMonitorWindow('2026-11-30 14:54:00', win), '14:54 尚未进入隔夜监控窗口');
+  check(isWithinOvernightMonitorWindow('2026-11-30 14:55:00', win), '14:55 进入隔夜监控窗口（扫描启动）');
+  check(isWithinOvernightMonitorWindow('2026-11-30 15:00:00', win), '15:00 仍在监控窗口（轮询不漏 14:57）');
+  check(!isOvernightFinalMoment('2026-11-30 14:56:00'), '14:56 未到最终复核时刻，不提前判死');
+  check(isOvernightFinalMoment('2026-11-30 14:57:00'), '14:57 到最终复核时刻');
+
+  // —— 后端复核价兑现 ——
+  const d1 = evaluateOvernightEntry(mk({ entryPriceHint: 10.5 }), bars, undefined, '2026-11-30 14:57:00');
+  check(d1.kind === 'bought' && d1.buyPrice === 10.5 && d1.source === 'hint', '14:57 复核价在区间 → 立即买入');
+  const d2 = evaluateOvernightEntry(mk({ entryPriceHint: 11.5 }), bars, undefined, '2026-11-30 14:57:00');
+  check(d2.kind === 'unfilled', '14:57 复核价在区间外 → 立即未成交，不等日K兜底');
+
+  // —— 无 hint：14:57 bar / quote 兜底 ——
+  const d3 = evaluateOvernightEntry(mk(), bars, undefined, '2026-11-30 14:57:30');
+  check(d3.kind === 'bought' && d3.buyPrice === 10.6 && d3.source === 'minute_bar', 'hint 缺失 → 14:57 bar 兜底买入');
+  const earlyBars = [{ date: '2026-11-30 14:55:00', open: 12, high: 12.1, low: 11.9, close: 12 }];
+  const d4 = evaluateOvernightEntry(mk(), earlyBars, undefined, '2026-11-30 14:56:00');
+  check(d4.kind === 'skip', '14:56 价格超区间 → 不提前判未成交，继续监控（防误杀盘中回落）');
+  const lateBars = [{ date: '2026-11-30 14:57:00', open: 12, high: 12.1, low: 11.9, close: 12 }];
+  const d5 = evaluateOvernightEntry(mk(), lateBars, undefined, '2026-11-30 14:57:30');
+  check(d5.kind === 'unfilled', '14:57 价格仍在区间外 → 立即未成交');
+  const d6 = evaluateOvernightEntry(mk(), [], { price: 10.55 } as any, '2026-11-30 14:58:00');
+  check(d6.kind === 'bought' && d6.source === 'quote', '分钟线也缺失 → quote 现价兜底买入');
+
+  // —— 安全边界 ——
+  check(
+    evaluateOvernightEntry(mk({ entryPriceHint: 10.5 }), bars, undefined, '2026-11-30 14:50:00').kind === 'skip',
+    '14:50 窗口外不买入（闸门也不会误伤）',
+  );
+  check(
+    evaluateOvernightEntry(mk({ buyLow: null, buyHigh: null }), bars, undefined, '2026-11-30 14:57:00').kind === 'skip',
+    '买入区间缺失 → 不误买，交日K兜底',
+  );
+
+  // —— 静态接线防回归 ——
+  const monitor = fs.readFileSync('src/hooks/useIntradayMonitor.ts', 'utf8');
+  check(monitor.includes('isOvernightWindowRecord'), '盘中监控已引入隔夜识别');
+  check(monitor.includes('evaluateOvernightEntry(r, dayBars, q'), '盘中监控已接入隔夜复核判定');
+  check(monitor.includes('if (isOvernightWindowRecord(r)) continue;'), '14:50 闸门豁免隔夜记录');
+  const recorder = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+  check(recorder.includes('overnightRecordDay'), '收盘前日K兜底守卫豁免隔夜记录日');
+  const domain = fs.readFileSync('src/domain/winrate.ts', 'utf8');
+  check(domain.includes("daily_only: '14:55 实时监控，14:57 复核买入'"), '执行风格文案已改为实时监控');
+  const table = fs.readFileSync('src/components/WinRateTradeTable.tsx', 'utf8');
+  check(table.includes('日K兜底补录'), '日K兜底标签已标注「补录」');
+  check(!table.includes('仅日K结算'), '执行规则列已删除「仅日K结算」误导文案');
 }

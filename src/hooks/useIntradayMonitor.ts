@@ -15,7 +15,8 @@
  *         （高开超限 / 一字板 / 低开 → 未成交）；错过开盘即失去打板意义。
  *       · intraday_limit（其余所有非尾盘战法）：盘中每分钟检查价格是否进入 [buyLow,buyHigh]，
  *         落入即模拟买入；开盘超限也绝不放弃，全天候挂单到 14:50。
- *       · daily_only（隔夜持股）：完全不参与，只交日K结算。
+ *       · daily_only（隔夜持股）：14:55 扫描 / 14:57 复核，盘中直接兑现后端复核价
+ *         （entryPriceHint），无 hint 时用 14:57 bar / quote 兜底；区间外立刻未成交。日K兜底仅最后保险。
  *  5. 状态流转：待买入 → 持仓中（盘中 bought）→ 未成交（软标记，14:50 闸门）。
  *     「未成交」绝不落成终态 status='invalid'：settleOpenRecords 只处理 open，标 invalid
  *     会永远无法翻案。软标记（status 仍 open）让晚间日K兜底有权复判，保证绝对不漏票。
@@ -51,6 +52,10 @@ import {
 import { canSellToday, type WinRateRecord } from '../domain/winrate';
 import { getEntryTimeWindow } from '../domain/winrate-config';
 import { normalizeTradePlanHierarchy } from '../lib/plan-normalize';
+import {
+  isOvernightWindowRecord,
+  evaluateOvernightEntry,
+} from '../lib/overnight-entry';
 import type { Quote } from '../domain/types';
 
 /** 轮询间隔（毫秒）：1 分钟 */
@@ -93,8 +98,10 @@ function getMonitable(today: string): WinRateRecord[] {
  * 可被盘中监控【买入】的记录（待买入）：
  *  - status=open 且 buyPrice==null（沿用既有「待买入」语义，不新增 pending 数据层状态）
  *  - intradayEntryResolved 未判定（bought / unfilled 都不再参与，天然幂等）
- *  - entryStyle 非 null / 非 daily_only（隔夜持股尾盘买入只交日K结算）
- *  - entryTargetDate === today：唯一允许盘中触发的买入日（用户拍板日期锁）
+ *  - 两类买入日：
+ *      · 普通战法：entryStyle 非 null / 非 daily_only 且 entryTargetDate === today（用户拍板日期锁）
+ *      · 隔夜持股法（2026-11-30 退化修复）：entryStyle=daily_only、entryTargetDate 恒为 null，
+ *        但买入发生在【记录日尾盘】14:55~14:57，必须纳入；用 r.date === today 锁定记录日。
  *  历史旧记录无 entryStyle / entryTargetDate → 自动排除，零回归。
  */
 function getPendingEntries(today: string): WinRateRecord[] {
@@ -103,9 +110,10 @@ function getPendingEntries(today: string): WinRateRecord[] {
       r.trade.status === 'open' &&
       r.trade.buyPrice == null &&
       r.trade.intradayEntryResolved == null &&
-      r.entryStyle != null &&
-      r.entryStyle !== 'daily_only' &&
-      r.entryTargetDate === today &&
+      ((r.entryStyle != null &&
+        r.entryStyle !== 'daily_only' &&
+        r.entryTargetDate === today) ||
+        (isOvernightWindowRecord(r) && r.date === today)) &&
       // 计划残缺（止损/目标一缺失）→ 不允许盘中买入；目标倒挂先归一化再判，
       // 不再因上游脏数据把整条记录拉黑（2026-11-30「目标价倒挂死锁」事故）。
       isPlanTradable(normalizeTradePlanHierarchy(r)),
@@ -173,6 +181,12 @@ function coarseFilter(groups: Map<string, CodeGroup>, quotes: Map<string, Quote>
     }
 
     for (const r of g.buy) {
+      // 隔夜持股法：14:55 扫描 / 14:57 复核，必须拉 1min 取 14:57 bar 兜底，
+      // 绝不能被 quote 粗筛「当前价不在区间」提前判死（盘中回落仍可能成交）。
+      if (isOvernightWindowRecord(r)) {
+        needFetch = true;
+        continue;
+      }
       const style = r.entryStyle ?? 'daily_only';
       if (style === 'instant' && q != null && q.open != null) {
         const oneWordLimit =
@@ -253,6 +267,33 @@ function processCode(
   if (dayBars.length > 0) {
     for (const r of group.buy) {
       if (handledBuyIds.has(r.id)) continue; // 已由 quote 粗筛直接判未成交
+
+      // ── 隔夜持股法专用链路（14:55 扫描 / 14:57 复核）────────────────────
+      // 后端 winrateSnapshot.mjs 已在 14:57 用分钟线复核：成功写 entryPriceHint，
+      // 前端此处优先兑现该复核价；hint 缺失时用 14:57 bar / quote 兜底。
+      // 区间内立即转「持仓中」，区间外立刻判「未成交」，绝不等晚上日K兜底。
+      if (isOvernightWindowRecord(r)) {
+        const dec = evaluateOvernightEntry(r, dayBars, q, new Date());
+        if (dec.kind === 'bought') {
+          updateTrade(r.id, {
+            ...intradayCleanupFields(r),
+            buyDate: today,
+            buyPrice: dec.buyPrice,
+            status: 'open',
+            monitorBought: true,
+            entrySource: 'intraday',
+            intradayEntryResolved: 'bought',
+          });
+        } else if (dec.kind === 'unfilled') {
+          updateTrade(r.id, {
+            intradayEntryResolved: 'unfilled',
+            entrySource: 'intraday',
+          });
+        }
+        // skip（未到 14:57 / 无价格）→ 保持待买入，下一轮继续监控
+        continue;
+      }
+
       const np = normalizeTradePlanHierarchy(r);
       const plan: EntryPlan = {
         buyLow: np.buyLow,
@@ -359,6 +400,8 @@ export function useIntradayMonitor(): void {
       const now = new Date();
       if (isWeekday(now) && now.getHours() * 60 + now.getMinutes() >= RECORD_CUTOFF_MINS) {
         for (const r of getPendingEntries(today)) {
+          // 隔夜持股法 14:55 才扫描、14:57 才复核，14:50 闸门绝不能提前判死（2026-11-30 退化修复）
+          if (isOvernightWindowRecord(r)) continue;
           updateTrade(r.id, {
             intradayEntryResolved: 'unfilled',
             entrySource: 'intraday',

@@ -67,6 +67,7 @@ import { useWinRateStore, getLiveRecords, applyMinuteResolution, registerMinuteR
 import { isWithinRecordWindow, isWeekday, MARKET_CLOSE_MINS } from '../lib/tradingTime';
 import { dedupeRecords } from '../lib/record-dedupe';
 import { toFullCode } from '../lib/full-code';
+import { isOvernightWindowRecord } from '../lib/overnight-entry';
 import {
   selectAutoDates, planStrategyMerge, missingSnapshotDates, chunkDates, yieldToUI,
 } from '../lib/winrate-backfill';
@@ -556,12 +557,15 @@ export function useWinRateRecorder() {
         // 收盘前【一律】跳过（不论盘中是否已判定 bought / unfilled）：若 14:50 已写 unfilled
         // 却放行，会用盘中未定稿日K抢先定案，把本该晚间翻案买入的票提前判未成交，违背
         // 「绝对不漏票」；bought 同理应等完整日K推进卖出。15:00 后 beforeClose=false，守卫自然失效。
-        if (
-          beforeClose &&
+        // 【隔夜 14:55/14:57 修复】隔夜持股法买入发生在记录日尾盘 14:57，收盘前交盘中监控兑现复核价；
+        // 不能用盘中未定稿日K提前定案（会把已在 14:57 成交的票误判为封板未成交）。15:00 后守卫失效，
+        // settleOpenRecords 正常日K兜底（simulateTrade 已支持 entryPriceHint 优先），保证最后保险仍在。
+        const ordinaryIntradayDay =
           rec.entryTargetDate === todayStr &&
           rec.entryStyle != null &&
-          rec.entryStyle !== 'daily_only'
-        ) {
+          rec.entryStyle !== 'daily_only';
+        const overnightRecordDay = isOvernightWindowRecord(rec) && rec.date === todayStr;
+        if (beforeClose && (ordinaryIntradayDay || overnightRecordDay)) {
           result.skippedIntraday++;
           continue;
         }

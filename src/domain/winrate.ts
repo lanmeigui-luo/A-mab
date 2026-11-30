@@ -37,8 +37,8 @@ export type BuyTiming = 't_close' | 't_next_open' | 't_close_or_next_open';
  *  - instant：打板类，买入日 9:30 第一分钟按开盘价一次性判定（高开超限 / 一字板 / 低开 → 未成交）。
  *  - intraday_limit：低吸 / 趋势类，买入日盘中每分钟检查价格是否进入 [buyLow, buyHigh]，
  *    只要有一分钟落入区间即模拟买入；14:50 仍未触发则打软标记，交晚间日K兜底翻案。
- *  - daily_only：尾盘买入类（隔夜持股法），买入发生在记录日尾盘，次日开盘绝不参与盘中监控，
- *    只交给日K结算，避免用 9:30 开盘价冒充尾盘成交价。
+ *  - daily_only：尾盘买入类（隔夜持股法），买入发生在【记录日】14:55 扫描 / 14:57 分钟线复核，
+ *    由盘中监控直接兑现复核价（entryPriceHint），次日开盘绝不参与；日K兜底仅为最后保险。
  * 缺省（老记录无此字段）一律按 daily_only 处理：不参与盘中买入，保持历史口径零回归。
  */
 export type EntryStyle = 'instant' | 'intraday_limit' | 'daily_only';
@@ -47,7 +47,7 @@ export type EntryStyle = 'instant' | 'intraday_limit' | 'daily_only';
  * 分层买入时间窗口（「逼近真实实盘买卖规则」）：战法只允许在窗口内触发买入。
  *  - 首板打板 / 连板晋级 → 09:30-10:30（早盘打板，下午直接作废）
  *  - 超短线战法 → 09:30-10:00（早盘定生死，过时作废）
- *  - 隔夜持股法 → 14:55 扫描 / 14:57 复核（尾盘型，daily_only 不参与盘中监控买入）
+ *  - 隔夜持股法 → 14:55 扫描 / 14:57 复核（尾盘型，由盘中监控直接兑现复核价，非「仅日K结算」）
  *  - 其余 intraday_limit 战法 → 09:30-14:50（全天挂单，留 10 分钟尾盘结算）
  * start/end 为 'HH:MM' 且含端点；mode='overnight_recheck' 表示尾盘扫描复核型。
  */
@@ -63,7 +63,7 @@ export interface EntryTimeWindow {
 export const ENTRY_STYLE_LABELS: Record<EntryStyle, string> = {
   instant: '9:30 开盘判定',
   intraday_limit: '盘中回踩进区间',
-  daily_only: '尾盘买入（仅日K结算）',
+  daily_only: '14:55 实时监控，14:57 复核买入',
 };
 
 /**

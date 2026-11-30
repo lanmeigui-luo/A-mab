@@ -80,7 +80,7 @@ function buyTimingPlanLabel(
 ): string {
   if (style === 'instant') return '9:30 开盘价判定买入（高开 / 一字板 / 低开则未成交）';
   if (style === 'intraday_limit') return '盘中价格进入买入区间即买入（14:50 未触发交日K复核）';
-  if (style === 'daily_only') return '记录日尾盘买入（仅日K结算）';
+  if (style === 'daily_only') return '14:55 实时监控，14:57 复核买入';
   if (t === 't_close') return '记录日尾盘买入（收盘价待定）';
   if (t === 't_close_or_next_open') return '记录日收盘优先，买不到顺延次日';
   return '次日开盘买入';
@@ -387,7 +387,7 @@ export function WinRateTradeTable({ records, onSelect }: Props) {
                       {shouldShowIntradayUnfilled(r.trade) && (
                         <span className="chip warn">盘中未成交·待复核</span>
                       )}
-                      {r.trade.entrySource === 'daily_k' && <span className="chip muted">日K兜底</span>}
+                      {r.trade.entrySource === 'daily_k' && <span className="chip muted">日K兜底补录</span>}
                       {r.trade.excludedFromStats && <span className="chip warn">已排除分母</span>}
                       {r.trade.anomalies.includes('t_plus_1_violation') && (
                         <span className="chip warn">T+1 违规</span>

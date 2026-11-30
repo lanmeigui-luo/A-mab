@@ -21,6 +21,7 @@
     "src/lib/winrate-sim.ts",
     "src/lib/winrate-stats.ts",
     "src/lib/winrate-minute.ts",
+    "src/lib/overnight-entry.ts",
     "src/lib/full-code.ts",
     "src/lib/record-dedupe.ts",
     "src/lib/winrate-import.ts",
