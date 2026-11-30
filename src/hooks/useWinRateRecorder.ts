@@ -192,6 +192,7 @@ function recordsFromSnapshot(snapshot: WinRateSnapshot, isHistorical: boolean): 
           recordedAt,
           buyTiming: cfg.buyTiming,
           entryStyle: cfg.entryStyle,
+          entryTimeWindow: cfg.entryTimeWindow,
           holdDays: cfg.holdDays,
           paramVersion: cfg.paramVersion,
         }));
@@ -246,6 +247,7 @@ function recordsFromSnapshot(snapshot: WinRateSnapshot, isHistorical: boolean): 
         // 与 t_close 战法（首板打板/龙头/隔夜持股）配置相悖，也不会被盘中买入引擎接管。
         buyTiming: cfg.buyTiming,
         entryStyle: cfg.entryStyle,
+        entryTimeWindow: cfg.entryTimeWindow,
         // 收盘快照同样锁定「记录日之后第一个交易日」为唯一盘中触发日；
         // 历史快照回填时该日已过，不会误触发（晚间日K兜底正常结算）。
         entryTargetDate: cfg.entryStyle === 'daily_only' ? null : nextTradingDateGuess(snapshot.date),
@@ -422,6 +424,7 @@ export function useWinRateRecorder() {
             recordedAt,
             buyTiming: cfg.buyTiming,
             entryStyle: cfg.entryStyle,
+            entryTimeWindow: cfg.entryTimeWindow,
             holdDays: cfg.holdDays,
             paramVersion: cfg.paramVersion,
           }));
@@ -494,6 +497,7 @@ export function useWinRateRecorder() {
             // daily_only（隔夜持股 / 未接入战法）不参与盘中监控，entryTargetDate 置 null。
             // 历史旧记录无这些字段 → 按 daily_only 处理，零回归。
             entryStyle: cfg.entryStyle,
+            entryTimeWindow: cfg.entryTimeWindow,
             entryTargetDate: cfg.entryStyle === 'daily_only' ? null : nextTradingDateGuess(date),
             backfilled: isBackfill,
             // 触发时机口径：短期方案一律为盘中尾盘快照

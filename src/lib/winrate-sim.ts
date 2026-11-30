@@ -92,8 +92,9 @@
 
 import type { WinRateRecord, TradeRecord, WinRateAnomaly, SellReason, BuyTiming } from '../domain/winrate';
 import type { KlineRow, MinuteRow } from '../domain/types';
-import { TRADE_RULE_VERSION } from '../domain/winrate-config';
+import { TRADE_RULE_VERSION, getWinRateConfig } from '../domain/winrate-config';
 import { evaluateDailyEntryFallback } from './winrate-minute';
+import { isFullDayEntryWindow } from './tradingTime';
 
 export interface SimSuspensionRange {
   from: string; // YYYY-MM-DD 含
@@ -374,6 +375,8 @@ export function simulateTrade(
   // 软标记根本不会写入，若仍按开盘价判死就会漏掉「开盘超限、盘中回落进区间」的票。
   const prevMonitorBought = record.trade.monitorBought === true;
   const entryStyle = record.entryStyle ?? null;
+  // 【分层买入时间窗口】老记录快照缺失时按 strategyId 反查配置兜底；仍无配置则不限制（零回归）。
+  const entryWindow = record.entryTimeWindow ?? getWinRateConfig(record.strategyId)?.entryTimeWindow ?? null;
 
   // 重新模拟：清空旧执行结果，保留 backfilled 标记
   // 重算记录统一打当前规则版本（已平仓记录已在上方提前返回，保留其自身版本，不被覆盖）
@@ -463,7 +466,10 @@ export function simulateTrade(
   // 若仍按开盘价判 high_open_unfilled 就会错杀「开盘超限、盘中回落」的票。
   // instant（首板打板 / 连板晋级）仍按开盘价判定，保持开盘秒买的打板语义；
   // daily_only 尾盘买入本就不参与盘中监控，不走此处。
-  const dailyFallbackBuy =
+  // 【时间窗口分层】日K只有 OHLC、无分钟时点，无法证明日内极值发生在允许时段：
+  // 只有「全天挂单（09:30-14:50）」战法允许用日内极值翻案；早盘窗口（打板/超短）
+  // 与尾盘窗口（隔夜）一律不翻案，窗口外才达成的条件仅留痕、不买入。
+  const dailyFallbackRaw =
     !hasLockedEntry &&
     entryStyle === 'intraday_limit' &&
     buyTiming !== 't_close'
@@ -471,8 +477,14 @@ export function simulateTrade(
           { open: buyDayK.open, high: buyDayK.high, low: buyDayK.low, close: buyDayK.close },
           { buyLow: record.buyLow, buyHigh: record.buyHigh },
           entryStyle,
+          null, // 先不限制窗口，专门检测「日内极值是否曾进入区间」
         )
       : null;
+  const windowAllowsFallback = isFullDayEntryWindow(entryWindow);
+  const dailyFallbackBuy = windowAllowsFallback ? dailyFallbackRaw : null;
+  if (dailyFallbackRaw && !dailyFallbackBuy) {
+    anomalies.push('entry_time_window_exceeded');
+  }
 
   // ── 未成交判定 + 成交价（按买入时机分支）─────────────────────────────
   let buyPrice: number;

@@ -66,7 +66,9 @@ import {
   buildSignalGroups,
   shouldShowBothSections,
 } from '../src/lib/plan-overlay';
-import { TRADE_RULE_VERSION, WINRATE_STRATEGY_CONFIG } from '../src/domain/winrate-config';
+import { TRADE_RULE_VERSION, WINRATE_STRATEGY_CONFIG, ENTRY_WINDOWS, getEntryTimeWindow } from '../src/domain/winrate-config';
+import { isWithinEntryTimeWindow, isFullDayEntryWindow } from '../src/lib/tradingTime';
+import { normalizeTradePlanHierarchy } from '../src/lib/plan-normalize';
 import type { WinRateRecord, TradeRecord, SellReason, WinRateAnomaly } from '../src/domain/winrate';
 import type { KlineRow } from '../src/domain/types';
 import {
@@ -1855,6 +1857,92 @@ function runFullDayEntryAssertion() {
   }
 }
 
+function runEntryTimeWindowAssertion() {
+  section('分层买入窗口 W1：12 战法映射（打板早盘 / 超短早盘 / 隔夜尾盘 / 其余全天）');
+  {
+    const w = (id: string) => WINRATE_STRATEGY_CONFIG[id]?.entryTimeWindow;
+    check(w('first-board')?.start === '09:30' && w('first-board')?.end === '10:30', '首板打板 → 09:30-10:30');
+    check(w('board-advance')?.start === '09:30' && w('board-advance')?.end === '10:30', '连板晋级 → 09:30-10:30');
+    check(w('ultra-short')?.start === '09:30' && w('ultra-short')?.end === '10:00', '超短线 → 09:30-10:00');
+    check(w('overnight-hold')?.start === '14:55' && w('overnight-hold')?.end === '14:57', '隔夜持股 → 14:55-14:57');
+    check(w('overnight-hold')?.mode === 'overnight_recheck', '隔夜持股 → 尾盘扫描复核模式');
+    for (const id of ['trend-break', 'ma-bull', 'dragon', 'pullback-buy', 'dragon-return', 'oversold-bounce', 'volume-price-up']) {
+      const win = w(id);
+      check(win?.start === '09:30' && win?.end === '14:50', `${id} → 09:30-14:50 全天挂单`);
+    }
+    check(getEntryTimeWindow('event') === null, '未接入战法 → 无窗口');
+  }
+
+  section('分层买入窗口 W2：窗口判定纯函数（含端点）');
+  {
+    check(isWithinEntryTimeWindow(ENTRY_WINDOWS.board, '2026-01-02 09:30:00'), '打板 09:30 在窗口内');
+    check(isWithinEntryTimeWindow(ENTRY_WINDOWS.board, '2026-01-02 10:30:00'), '打板 10:30 在窗口内（含端点）');
+    check(!isWithinEntryTimeWindow(ENTRY_WINDOWS.board, '2026-01-02 10:31:00'), '打板 10:31 超窗');
+    check(!isWithinEntryTimeWindow(ENTRY_WINDOWS.ultraShort, '2026-01-02 10:01:00'), '超短 10:01 超窗');
+    check(!isWithinEntryTimeWindow(ENTRY_WINDOWS.allDay, '2026-01-02 14:51:00'), '全天窗口 14:51 超窗（尾盘结算）');
+    check(isFullDayEntryWindow(ENTRY_WINDOWS.allDay), '全天窗口允许日K兜底翻案');
+    check(!isFullDayEntryWindow(ENTRY_WINDOWS.board), '打板早盘窗口不得日K翻案');
+    check(!isFullDayEntryWindow(ENTRY_WINDOWS.ultraShort), '超短早盘窗口不得日K翻案');
+    check(!isFullDayEntryWindow(ENTRY_WINDOWS.overnight), '隔夜尾盘窗口不得日K翻案');
+    check(isWithinEntryTimeWindow(null, '2026-01-02 14:59:00'), '无窗口配置 → 不限制（老记录零回归）');
+  }
+
+  section('分层买入窗口 W3：盘中触发越窗 → 不买入 + 留痕');
+  {
+    const plan = { buyLow: 90, buyHigh: 100, stop: 85 };
+    const lateBars: MinuteBar[] = [
+      { date: '2026-01-02 09:45:00', open: 105, high: 106, low: 104, close: 105 },
+      { date: '2026-01-02 10:30:00', open: 95, high: 96, low: 94, close: 95 },
+    ];
+    const late = evaluateIntradayEntry(lateBars, plan, 'intraday_limit', ENTRY_WINDOWS.ultraShort);
+    check(late.kind === 'window_exceeded' && late.barDate === '2026-01-02 10:30:00', '超短线 10:30 才达成 → window_exceeded，不买');
+    const okBars: MinuteBar[] = [
+      { date: '2026-01-02 09:35:00', open: 105, high: 106, low: 104, close: 105 },
+      { date: '2026-01-02 09:45:00', open: 95, high: 96, low: 94, close: 95 },
+    ];
+    const ok = evaluateIntradayEntry(okBars, plan, 'intraday_limit', ENTRY_WINDOWS.ultraShort);
+    check(ok.kind === 'bought' && ok.buyPrice === 95, '超短线 09:45 落入区间 → 正常买入');
+    const allDayBars: MinuteBar[] = [{ date: '2026-01-02 14:30:00', open: 95, high: 96, low: 94, close: 95 }];
+    check(evaluateIntradayEntry(allDayBars, plan, 'intraday_limit', ENTRY_WINDOWS.allDay).kind === 'bought', '全天窗口 14:30 落入区间 → 买入');
+    const boardBars: MinuteBar[] = [{ date: '2026-01-02 14:00:00', open: 95, high: 96, low: 94, close: 95 }];
+    check(evaluateIntradayEntry(boardBars, plan, 'instant', ENTRY_WINDOWS.board).kind === 'window_exceeded', '打板 14:00 才触发 → 越窗作废');
+    check((ANOMALY_LABELS as Record<string, string>)['entry_time_window_exceeded']?.includes('超出允许买入时间'), '异常文案含「超出允许买入时间」');
+    const monitor = fs.readFileSync('src/hooks/useIntradayMonitor.ts', 'utf8');
+    check(monitor.includes("dec.kind === 'window_exceeded'"), '监控层处理 window_exceeded 决策');
+    check(monitor.includes('entry_time_window_exceeded'), '监控层写入越窗异常标注');
+  }
+
+  section('分层买入窗口 W4：日K兜底仅全天窗口可翻案');
+  {
+    const dayK = { open: 110, high: 111, low: 95, close: 108 };
+    const plan = { buyLow: 90, buyHigh: 100, stop: 85 };
+    check(evaluateDailyEntryFallback(dayK, plan, 'intraday_limit', ENTRY_WINDOWS.allDay) != null, '全天窗口：日K日内极值进入区间 → 翻案买入');
+    check(evaluateDailyEntryFallback(dayK, plan, 'intraday_limit', ENTRY_WINDOWS.ultraShort) === null, '超短早盘窗口：不得用日内极值翻案');
+  }
+
+  section('目标价倒挂 D1：出口归一化，不再被引擎拉黑');
+  {
+    const dirty = { buyLow: 90, buyHigh: 94.84, stop: 85, target1: 91.71, target2: 100 };
+    check(!isPlanTradable(dirty), '原始倒挂计划仍被严格校验拒绝（语义未改，零回归）');
+    const norm = normalizeTradePlanHierarchy(dirty);
+    check(norm.adjusted && norm.notes.length > 0, '归一化标记已修正 + 留下审计说明');
+    check(norm.target1 === 96.74, 'target1 强制修正为 max(94.84×1.02, 91.71)=96.74');
+    check(norm.target1! > norm.buyHigh! && norm.target2! > norm.target1!, '修正后满足 buyHigh < target1 < target2');
+    check(isPlanTradable(norm), '归一化后 isPlanTradable 通过 → 引擎不再拉黑');
+    const n2 = normalizeTradePlanHierarchy({ buyLow: 10, buyHigh: 11, stop: 9, target1: 12, target2: 11.5 });
+    check(n2.target2 === 12.24, '目标二倒挂于目标一 → 强制修正为 12.24');
+    const incomplete = normalizeTradePlanHierarchy({ buyLow: null, buyHigh: 12, stop: null, target1: null, target2: null });
+    check(incomplete.buyLow === null && !incomplete.adjusted, '残缺计划原样透传，绝不硬凑数值');
+
+    const tp = fs.readFileSync('server/strategies/tradeplan.mjs', 'utf8');
+    check(tp.includes('target1 <= buyHigh'), '后端出口含目标一倒挂判定');
+    check(tp.includes('(buyHigh * 1.02).toFixed(2)'), '后端出口含 buyHigh×1.02 强制上移');
+    check(tp.includes('planHierarchyFixed'), '后端出口输出层级修正审计标记');
+    const rec = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+    check((rec.match(/entryTimeWindow: cfg\.entryTimeWindow/g) ?? []).length >= 3, '记录生成链路写入买入窗口快照');
+  }
+}
+
 function runPlaceholderAssertion() {
   const plan = { buyLow: 10, buyHigh: 10.5, stop: 9, target1: 11, target2: 12 };
 
@@ -3033,6 +3121,7 @@ async function main() {
   runMinuteStatsAssertion();
   runEntryEngineAssertion();
   runFullDayEntryAssertion();
+  runEntryTimeWindowAssertion();
   runPlaceholderAssertion();
   runFullCodeAssertion();
   runEntryPriceHintAssertion();

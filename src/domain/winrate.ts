@@ -43,6 +43,22 @@ export type BuyTiming = 't_close' | 't_next_open' | 't_close_or_next_open';
  */
 export type EntryStyle = 'instant' | 'intraday_limit' | 'daily_only';
 
+/**
+ * 分层买入时间窗口（「逼近真实实盘买卖规则」）：战法只允许在窗口内触发买入。
+ *  - 首板打板 / 连板晋级 → 09:30-10:30（早盘打板，下午直接作废）
+ *  - 超短线战法 → 09:30-10:00（早盘定生死，过时作废）
+ *  - 隔夜持股法 → 14:55 扫描 / 14:57 复核（尾盘型，daily_only 不参与盘中监控买入）
+ *  - 其余 intraday_limit 战法 → 09:30-14:50（全天挂单，留 10 分钟尾盘结算）
+ * start/end 为 'HH:MM' 且含端点；mode='overnight_recheck' 表示尾盘扫描复核型。
+ */
+export interface EntryTimeWindow {
+  start: string;
+  end: string;
+  mode?: 'intraday' | 'overnight_recheck';
+  /** 人类可读说明（UI/审计用） */
+  note?: string;
+}
+
 /** 买入风格中文文案（UI 唯一出处） */
 export const ENTRY_STYLE_LABELS: Record<EntryStyle, string> = {
   instant: '9:30 开盘判定',
@@ -114,6 +130,7 @@ export type WinRateAnomaly =
   | 'snapshot_missing' // 该交易日无收盘快照（自动任务未运行）
   | 'intraday_unfilled'
   | 't_plus_1_violation' // 同日买卖，违反 T+1（已排除分母）
+  | 'entry_time_window_exceeded' // 盘中条件达成，但触发时刻超出该战法允许的买入时间窗口（不买，留痕复盘）
   | 'missing_plan_anomaly'; // 已买入但买卖计划残缺（买入区间/止损缺失） // 14:55 选中但 14:57 复核未成交（价格超出买入区间/停牌）
 
 /** 异常标注中文文案（唯一出处；逻辑层只用 key） */
@@ -136,6 +153,7 @@ export const ANOMALY_LABELS: Record<WinRateAnomaly, string> = {
   snapshot_missing: '快照缺失（当天未生成收盘快照）',
   intraday_unfilled: '14:57 复核未成交（价格超出买入区间）',
   t_plus_1_violation: 'T+1 违规（同日买卖，已排除分母）',
+  entry_time_window_exceeded: '触发超时，超出允许买入时间（本笔未买入）',
   missing_plan_anomaly: '计划残缺（缺买入区间/止损，已排除分母）',
   high_open_over_target1: '高开越过目标一(未成交)',
 };
@@ -419,6 +437,12 @@ export interface WinRateRecord {
   /** 盘中买入风格（记录时快照自 winrate-config，与 buyTiming 互补、不取代）；老记录缺省按 daily_only */
   entryStyle?: EntryStyle;
   /**
+   * 买入时间窗口快照（记录时取自 winrate-config 的战法配置）。
+   * 盘中监控与日K兜底买入前必须校验触发时刻落在本窗口内；窗口外达成条件不买、留痕。
+   * 老记录缺省为 null → 按 strategyId 查配置兜底；仍无配置则不限制（历史口径零回归）。
+   */
+  entryTimeWindow?: EntryTimeWindow | null;
+  /**
    * 唯一允许盘中触发买入的日期（YYYY-MM-DD，用户拍板的日期锁）。
    *  - t_next_open：记录日之后的第一个交易日（nextTradingDateGuess 估算，节假日由日K兜底补位）；
    *  - t_close_or_next_open：顺延的次日（记录日尾盘买入交日K兜底，盘中只盯次日）；
@@ -686,6 +710,7 @@ export interface MakePlaceholderOptions {
   recordedAt: string;
   buyTiming?: BuyTiming;
   entryStyle?: EntryStyle;
+  entryTimeWindow?: EntryTimeWindow | null;
   holdDays?: { min: number; max: number } | null;
   paramVersion?: string;
 }
@@ -726,6 +751,7 @@ export function makePlaceholderRecord(o: MakePlaceholderOptions): WinRateRecord 
     tPlus1SellDate: null,
     buyTiming: o.buyTiming,
     entryStyle: o.entryStyle,
+    entryTimeWindow: o.entryTimeWindow ?? null,
     entryTargetDate: null,
     paramVersion: o.paramVersion ?? '',
     backfilled: o.backfilled,

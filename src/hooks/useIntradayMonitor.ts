@@ -49,6 +49,8 @@ import {
   type EntryPlan,
 } from '../lib/winrate-minute';
 import { canSellToday, type WinRateRecord } from '../domain/winrate';
+import { getEntryTimeWindow } from '../domain/winrate-config';
+import { normalizeTradePlanHierarchy } from '../lib/plan-normalize';
 import type { Quote } from '../domain/types';
 
 /** 轮询间隔（毫秒）：1 分钟 */
@@ -104,8 +106,9 @@ function getPendingEntries(today: string): WinRateRecord[] {
       r.entryStyle != null &&
       r.entryStyle !== 'daily_only' &&
       r.entryTargetDate === today &&
-      // 计划残缺（止损/目标缺失或目标倒挂）→ 不允许盘中买入，等快照重算完整后再说
-      isPlanTradable({ buyLow: r.buyLow, buyHigh: r.buyHigh, stop: r.stop, target1: r.target1, target2: r.target2 }),
+      // 计划残缺（止损/目标一缺失）→ 不允许盘中买入；目标倒挂先归一化再判，
+      // 不再因上游脏数据把整条记录拉黑（2026-11-30「目标价倒挂死锁」事故）。
+      isPlanTradable(normalizeTradePlanHierarchy(r)),
   );
 }
 
@@ -250,14 +253,17 @@ function processCode(
   if (dayBars.length > 0) {
     for (const r of group.buy) {
       if (handledBuyIds.has(r.id)) continue; // 已由 quote 粗筛直接判未成交
+      const np = normalizeTradePlanHierarchy(r);
       const plan: EntryPlan = {
-        buyLow: r.buyLow,
-        buyHigh: r.buyHigh,
+        buyLow: np.buyLow,
+        buyHigh: np.buyHigh,
         // 【死规矩】止损必须一并传入，缺失时 evaluateIntradayEntry 直接判 invalid
-        stop: r.stop,
+        stop: np.stop,
         limitUpPrice: q?.limitUpPrice ?? null,
       };
-      const dec = evaluateIntradayEntry(dayBars, plan, r.entryStyle);
+      // 买入时间窗口：优先记录时快照，老记录按 strategyId 反查配置；均无则不限制（零回归）
+      const entryWindow = r.entryTimeWindow ?? getEntryTimeWindow(r.strategyId);
+      const dec = evaluateIntradayEntry(dayBars, plan, r.entryStyle, entryWindow);
       if (dec.kind === 'bought') {
         // 盘中实时成交 → 转「持仓中」，并打防重标记：晚间日K兜底据此锁定买入、绝不二次买入
         updateTrade(r.id, {
@@ -284,6 +290,14 @@ function processCode(
         updateTrade(r.id, {
           intradayEntryResolved: 'unfilled',
           entrySource: 'intraday',
+        });
+      } else if (dec.kind === 'window_exceeded') {
+        // 【分层买入时间窗口】价格条件达成，但触发时刻超出该战法允许买入时间：
+        // 绝不买入，打软标记 + 异常留痕（entry_time_window_exceeded），供复盘。
+        updateTrade(r.id, {
+          intradayEntryResolved: 'unfilled',
+          entrySource: 'intraday',
+          anomalies: [...new Set([...(r.trade.anomalies || []), 'entry_time_window_exceeded' as never])],
         });
       }
       // skip → 保持「待买入」，下一轮继续监控

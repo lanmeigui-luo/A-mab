@@ -26,9 +26,10 @@
  * ───────────────────────────────────────────────────────────────────────
  */
 
-import type { WinRateRecord, TradeRecord, SellReason, MinuteResolveMeta, EntryStyle } from '../domain/winrate';
+import type { WinRateRecord, TradeRecord, SellReason, MinuteResolveMeta, EntryStyle, EntryTimeWindow } from '../domain/winrate';
 import type { KlineRow } from '../domain/types';
 import { TRADE_RULE_VERSION } from '../domain/winrate-config';
+import { isWithinEntryTimeWindow, isFullDayEntryWindow } from './tradingTime';
 
 /** 单根分钟 K 线（由服务端 kline-min 的 KlineRow 映射而来，仅取 OHLC） */
 export interface MinuteBar {
@@ -137,6 +138,11 @@ export type EntryDecision =
   | { kind: 'unfilled' }
   /** 买卖计划残缺（buyLow 或 stop 缺失）→ 绝对禁止买入，直接终态 invalid */
   | { kind: 'invalid' }
+  /**
+   * 价格条件已达成，但触发时刻落在该战法允许买入窗口之外 → 不买，留痕复盘。
+   * barDate = 首个窗口外触发 bar；调用方写 entry_time_window_exceeded 异常标注，不进持仓。
+   */
+  | { kind: 'window_exceeded'; barDate: string }
   /** 尚未触发 / 不适用 / 无计划：保持「待买入」，继续监控或交日K兜底 */
   | { kind: 'skip' };
 
@@ -177,6 +183,7 @@ export function evaluateIntradayEntry(
   bars: MinuteBar[],
   plan: EntryPlan,
   entryStyle: EntryStyle | null | undefined,
+  window?: EntryTimeWindow | null,
 ): EntryDecision {
   const style = entryStyle ?? 'daily_only';
   if (style === 'daily_only' || bars.length === 0) return { kind: 'skip' };
@@ -198,20 +205,31 @@ export function evaluateIntradayEntry(
     if (oneWordLimit) return { kind: 'unfilled' }; // 一字涨停无卖盘，买不进
     if (plan.buyHigh != null && first.open > plan.buyHigh) return { kind: 'unfilled' }; // 高开超限
     if (plan.buyLow != null && first.open < plan.buyLow) return { kind: 'unfilled' }; // 低开跌破区间
+    // 打板只在窗口内做 9:30 一次性判定（首板/连板 09:30-10:30）；窗口外触发即作废留痕。
+    if (!isWithinEntryTimeWindow(window, first.date)) {
+      return { kind: 'window_exceeded', barDate: first.date };
+    }
     return { kind: 'bought', buyPrice: first.open, barDate: first.date };
   }
 
-  // intraday_limit：逐分钟找首个进入买入区间的 bar
+  // intraday_limit：逐分钟找首个【落在买入窗口内】且进入买入区间的 bar。
+  // 窗口外的触发不买、记下首个越窗时刻；若整段只有越窗触发 → window_exceeded 留痕。
+  let exceededBarDate: string | null = null;
   for (const b of bars) {
     const low = Math.min(b.open, b.close, b.low);
     const high = Math.max(b.open, b.close, b.high);
     if (!buyRangeOverlap(low, high, plan.buyLow, plan.buyHigh)) continue;
+    if (!isWithinEntryTimeWindow(window, b.date)) {
+      if (!exceededBarDate) exceededBarDate = b.date;
+      continue;
+    }
     return {
       kind: 'bought',
       buyPrice: clampToBuyRange(b.open, plan.buyLow, plan.buyHigh),
       barDate: b.date,
     };
   }
+  if (exceededBarDate) return { kind: 'window_exceeded', barDate: exceededBarDate };
   return { kind: 'skip' };
 }
 
@@ -223,13 +241,20 @@ export function evaluateIntradayEntry(
  * 返回 null = 全天未进入（交 simulateTrade 按开盘价原逻辑处理未成交）。
  * instant（首板打板 / 连板晋级）/ daily_only 不走此处：instant 按开盘价判定以保持开盘秒买语义，
  * daily_only 尾盘买入本就不参与盘中监控。
+ * 【时间窗口】仅覆盖 09:30-14:50 的全天挂单战法允许日K翻案；早盘窗口（打板/超短）
+ * 与尾盘窗口（隔夜）不得用日内极值翻案——日K无法证明极值发生在允许时段。
  */
 export function evaluateDailyEntryFallback(
   dayK: { open: number; high: number; low: number; close: number },
   plan: EntryPlan,
   entryStyle: EntryStyle | null | undefined,
+  window?: EntryTimeWindow | null,
 ): { buyPrice: number } | null {
   if ((entryStyle ?? 'daily_only') !== 'intraday_limit') return null;
+  // 日K只有 OHLC、无分钟时点，无法证明日内极值发生在允许窗口内。
+  // 只有覆盖 09:30-14:50 的全天挂单战法才允许用日内极值翻案；
+  // 打板 / 超短 / 隔夜窗口一律不翻案（避免用下午的极值冒充早盘买点）。
+  if (!isFullDayEntryWindow(window)) return null;
   if (plan.buyLow == null && plan.buyHigh == null) return null;
   const low = Math.min(dayK.open, dayK.close, dayK.low);
   const high = Math.max(dayK.open, dayK.close, dayK.high);

@@ -253,6 +253,25 @@ export function buildTradePlan({ ind, snap, strategyIds = [] } = {}) {
     buyBasis = '涨停不可买入（止损与目标以现价为参考，供次日使用）';
   }
 
+  // ── 出口防线：目标价倒挂强制修正（2026-11-30「引擎死锁」事故）──────────
+  // 上游指标偶尔使 target1 <= buyHigh（实测安培龙 buyHigh=94.84 / target1=91.71）。
+  // 下游 isPlanTradable 严格判计划非法 → getPendingEntries 直接排除 → 连尝试都不尝试。
+  // 在计划生成出口统一修正，保证 stop < buyLow <= buyHigh < target1 < target2 的常识层级，
+  // 并把修正写进 basis / notes，保证「记录可审计」（不静默篡改）。
+  const hierarchyNotes = [];
+  if (target1 != null && buyHigh != null && target1 <= buyHigh) {
+    const fixed = Math.max(+(buyHigh * 1.02).toFixed(2), target1);
+    hierarchyNotes.push(`目标一 ${r2(target1)} 倒挂于买高 ${r2(buyHigh)}，强制修正为 ${fixed}`);
+    target1Basis = `${target1Basis || '原目标'}（出口修正：原目标低于买高，强制上移）`;
+    target1 = fixed;
+  }
+  if (target2 != null && target1 != null && target2 <= target1) {
+    const fixed = Math.max(+(target1 * 1.02).toFixed(2), target2);
+    hierarchyNotes.push(`目标二 ${r2(target2)} 倒挂于目标一 ${r2(target1)}，强制修正为 ${fixed}`);
+    target2Basis = `${target2Basis || '原目标'}（出口修正：原目标低于目标一，强制上移）`;
+    target2 = fixed;
+  }
+
   // 盈亏比：买入中值为基准；涨停时无买入价，改用现价并在 buyBasis 中说明
   const mid = buyLow != null && buyHigh != null ? (buyLow + buyHigh) / 2 : limitUp ? price : null;
   const denom = mid != null && stop != null ? mid - stop : null;
@@ -284,6 +303,9 @@ export function buildTradePlan({ ind, snap, strategyIds = [] } = {}) {
     addPrice: r2(addPrice),
     addBasis,
     profitLossRatio: ratioPL,
+    /** 目标价层级修正审计：倒挂计划已在出口强制修正，不再让下游误判为非法而拉黑 */
+    planHierarchyFixed: hierarchyNotes.length > 0,
+    planHierarchyNotes: hierarchyNotes,
     /** 输入缺失清单 —— 前端据此显示「不可算」而不是硬凑数字 */
     missing: [
       ma5 == null ? 'MA5' : null,

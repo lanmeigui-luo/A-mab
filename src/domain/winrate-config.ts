@@ -9,7 +9,7 @@
  * ⚠️ 本清单为「手工同步自 server/strategies/index.mjs」，后端增删战法需同步此处。
  */
 
-import type { BuyTiming, EntryStyle } from './winrate';
+import type { BuyTiming, EntryStyle, EntryTimeWindow } from './winrate';
 
 export interface HoldDays {
   min: number;
@@ -34,6 +34,11 @@ export interface StrategyWinRateConfig {
    * 详见 winrate.ts 的 EntryStyle 注释。历史旧 WinRateRecord 无此字段时按 daily_only 处理。
    */
   entryStyle: EntryStyle;
+  /**
+   * 分层买入时间窗口（逼近真实实盘规则）：盘中监控/日K兜底买入前必须校验触发时刻在本窗口内。
+   * null = 不限制（仅未接入的占位战法可能如此）。
+   */
+  entryTimeWindow: EntryTimeWindow | null;
   /** 是否可用于胜率统计（false = 数据源未接入，不产生信号） */
   enabled: boolean;
 }
@@ -75,6 +80,20 @@ function parseHoldDays(holding: string): HoldDays | null {
   return null;
 }
 
+/**
+ * 分层买入时间窗口常量（用户拍板：逼近真实实盘买卖规则）。
+ *  - BOARD：首板打板 / 连板晋级，早盘 09:30-10:30 打板，下午直接作废。
+ *  - ULTRA_SHORT：超短线，09:30-10:00 早盘定生死，过时作废。
+ *  - ALL_DAY：其余非打板战法，09:30-14:50 全天挂单，留 10 分钟尾盘结算。
+ *  - OVERNIGHT：隔夜持股法，14:55 扫描选股 / 14:57 分钟线复核买入（daily_only，不参与盘中监控买入）。
+ */
+export const ENTRY_WINDOWS = {
+  board: { start: '09:30', end: '10:30', mode: 'intraday', note: '早盘打板，下午作废' },
+  ultraShort: { start: '09:30', end: '10:00', mode: 'intraday', note: '早盘定生死，过时作废' },
+  allDay: { start: '09:30', end: '14:50', mode: 'intraday', note: '全天挂单，留 10 分钟尾盘结算' },
+  overnight: { start: '14:55', end: '14:57', mode: 'overnight_recheck', note: '14:55 扫描选股，14:57 分钟线复核买入' },
+} satisfies Record<string, EntryTimeWindow>;
+
 interface RawDef {
   id: string;
   name: string;
@@ -82,6 +101,7 @@ interface RawDef {
   available: boolean;
   buyTiming: BuyTiming;
   entryStyle: EntryStyle;
+  entryTimeWindow: EntryTimeWindow | null;
   ruleNote: string;
 }
 
@@ -100,18 +120,18 @@ interface RawDef {
  *    事件驱动（未接入，不产生信号）→ 完全交给日K结算。
  */
 const RAW_DEFS: RawDef[] = [
-  { id: 'first-board', name: '首板打板', holding: '次日', available: true, buyTiming: 't_close_or_next_open', entryStyle: 'instant', ruleNote: '记录日收盘优先、封板或超区间顺延次日；次日冲高或封板走弱即离场，持股 ≤1 个交易日' },
-  { id: 'board-advance', name: '连板晋级', holding: '次日', available: true, buyTiming: 't_next_open', entryStyle: 'instant', ruleNote: '次日换手晋级失败即离场，持股 ≤1 个交易日' },
-  { id: 'trend-break', name: '趋势突破', holding: '5-20 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', ruleNote: '突破后沿趋势持有 5-20 个交易日，跌破关键支撑离场' },
-  { id: 'ma-bull', name: '均线多头', holding: '10-30 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', ruleNote: '均线多头排列中持有 10-30 个交易日，均线走坏离场' },
-  { id: 'dragon', name: '龙头战法', holding: '1-5 天', available: true, buyTiming: 't_close_or_next_open', entryStyle: 'intraday_limit', ruleNote: '记录日收盘优先、封板或超区间顺延次日；龙头主升持有 1-5 个交易日，断板即走' },
-  { id: 'pullback-buy', name: '低吸回踩', holding: '3-10 天', available: true, buyTiming: 't_close_or_next_open', entryStyle: 'intraday_limit', ruleNote: '记录日收盘优先、未进伏击圈顺延次日；回踩确认后持有 3-10 个交易日，放量跌破防守线离场' },
-  { id: 'dragon-return', name: '龙回头', holding: '3-10 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', ruleNote: '反攻确认后持有 3-10 个交易日，再度走弱离场' },
-  { id: 'oversold-bounce', name: '超跌反弹', holding: '3-10 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', ruleNote: '反弹确认后持有 3-10 个交易日，反弹衰竭离场' },
-  { id: 'ultra-short', name: '超短线战法', holding: '1-3 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', ruleNote: '持股 1-3 个交易日，次日不强即走' },
-  { id: 'volume-price-up', name: '量价齐升', holding: '3-15 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', ruleNote: '量价配合持有 3-15 个交易日，量价背离离场' },
-  { id: 'overnight-hold', name: '隔夜持股法', holding: '1 天', available: true, buyTiming: 't_close', entryStyle: 'daily_only', ruleNote: '尾盘买入、次日 10:00 前强制卖出，持仓仅 1 个交易日' },
-  { id: 'event', name: '事件驱动', holding: '—', available: false, buyTiming: 't_next_open', entryStyle: 'daily_only', ruleNote: '数据源未接入，不产生信号（holding=—）' },
+  { id: 'first-board', name: '首板打板', holding: '次日', available: true, buyTiming: 't_close_or_next_open', entryStyle: 'instant', entryTimeWindow: ENTRY_WINDOWS.board, ruleNote: '记录日收盘优先、封板或超区间顺延次日；次日冲高或封板走弱即离场，持股 ≤1 个交易日' },
+  { id: 'board-advance', name: '连板晋级', holding: '次日', available: true, buyTiming: 't_next_open', entryStyle: 'instant', entryTimeWindow: ENTRY_WINDOWS.board, ruleNote: '次日换手晋级失败即离场，持股 ≤1 个交易日' },
+  { id: 'trend-break', name: '趋势突破', holding: '5-20 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.allDay, ruleNote: '突破后沿趋势持有 5-20 个交易日，跌破关键支撑离场' },
+  { id: 'ma-bull', name: '均线多头', holding: '10-30 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.allDay, ruleNote: '均线多头排列中持有 10-30 个交易日，均线走坏离场' },
+  { id: 'dragon', name: '龙头战法', holding: '1-5 天', available: true, buyTiming: 't_close_or_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.allDay, ruleNote: '记录日收盘优先、封板或超区间顺延次日；龙头主升持有 1-5 个交易日，断板即走' },
+  { id: 'pullback-buy', name: '低吸回踩', holding: '3-10 天', available: true, buyTiming: 't_close_or_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.allDay, ruleNote: '记录日收盘优先、未进伏击圈顺延次日；回踩确认后持有 3-10 个交易日，放量跌破防守线离场' },
+  { id: 'dragon-return', name: '龙回头', holding: '3-10 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.allDay, ruleNote: '反攻确认后持有 3-10 个交易日，再度走弱离场' },
+  { id: 'oversold-bounce', name: '超跌反弹', holding: '3-10 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.allDay, ruleNote: '反弹确认后持有 3-10 个交易日，反弹衰竭离场' },
+  { id: 'ultra-short', name: '超短线战法', holding: '1-3 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.ultraShort, ruleNote: '持股 1-3 个交易日，次日不强即走' },
+  { id: 'volume-price-up', name: '量价齐升', holding: '3-15 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.allDay, ruleNote: '量价配合持有 3-15 个交易日，量价背离离场' },
+  { id: 'overnight-hold', name: '隔夜持股法', holding: '1 天', available: true, buyTiming: 't_close', entryStyle: 'daily_only', entryTimeWindow: ENTRY_WINDOWS.overnight, ruleNote: '尾盘买入、次日 10:00 前强制卖出，持仓仅 1 个交易日' },
+  { id: 'event', name: '事件驱动', holding: '—', available: false, buyTiming: 't_next_open', entryStyle: 'daily_only', entryTimeWindow: null, ruleNote: '数据源未接入，不产生信号（holding=—）' },
 ];
 
 /** 战法 → 胜率配置映射表（P1 落地全量，由 STRATEGY_DEFS 核对） */
@@ -125,6 +145,7 @@ export const WINRATE_STRATEGY_CONFIG: Record<string, StrategyWinRateConfig> = Ob
       holdingRaw: d.holding,
       buyTiming: d.buyTiming,
       entryStyle: d.entryStyle,
+      entryTimeWindow: d.entryTimeWindow,
       ruleNote: d.ruleNote,
       paramVersion: STRATEGY_PARAM_VERSION,
       enabled: d.available,
@@ -135,6 +156,14 @@ export const WINRATE_STRATEGY_CONFIG: Record<string, StrategyWinRateConfig> = Ob
 /** 取单战法配置（不存在返回 undefined） */
 export function getWinRateConfig(strategyId: string): StrategyWinRateConfig | undefined {
   return WINRATE_STRATEGY_CONFIG[strategyId];
+}
+
+/**
+ * 取战法的买入时间窗口快照（不存在返回 null）。
+ * 供记录生成（写快照）、老记录兜底（按 strategyId 反查）共用，口径唯一。
+ */
+export function getEntryTimeWindow(strategyId: string): EntryTimeWindow | null {
+  return WINRATE_STRATEGY_CONFIG[strategyId]?.entryTimeWindow ?? null;
 }
 
 /** 可用于胜率统计的战法（enabled 且持有周期可映射） */
