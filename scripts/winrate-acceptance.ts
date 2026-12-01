@@ -12,8 +12,9 @@
  */
 import {
   simulateTrade, locateBuyDayIndex, canSettleRecord, hasCloseReviewConclusion,
-  getExpiryExitRule, resolveExpiryExitPrice,
+  getExpiryExitRule, resolveExpiryExitPrice, minuteBarsToExpiryRows,
 } from '../src/lib/winrate-sim';
+import { evaluateOvernightExitAt10, buildIntradayClosePatch } from '../src/lib/intraday-trigger';
 import { computeWinRateStats } from '../src/lib/winrate-stats';
 import {
   tradeTriggerPrice,
@@ -2930,6 +2931,98 @@ function runExpiryExitAssertion() {
   }
 }
 
+// ───────── 盘中10:00清仓 + 结算分钟线接线（2026-12-01 补两处断层） ─────────
+function runIntradayExpiryWiringAssertion() {
+  const bar = (t: string, o: number, h: number, l: number, c: number) => ({
+    date: `2026-11-21 ${t}:00`, open: o, high: h, low: l, close: c, volume: 100,
+  });
+
+  section('时点清仓接线 G1：盘中未到 10:00 不触发');
+  {
+    const bars = [bar('09:35', 10, 10.2, 9.9, 10.1), bar('09:59', 10.1, 10.4, 10.0, 10.3)];
+    const now9 = new Date('2026-11-21T09:59:00');
+    check(evaluateOvernightExitAt10(bars, now9, '2026-11-21') === null, '09:59 不触发时点清仓');
+  }
+
+  section('时点清仓接线 G2：到 10:00 按窗口最后一根 bar 真实价（非最高）');
+  {
+    const bars = [
+      bar('09:35', 10, 10.2, 9.9, 10.1),
+      bar('09:58', 10.1, 10.5, 10.0, 10.4), // 盘中最高 10.5
+      bar('10:00', 10.4, 10.45, 10.3, 10.4),
+      bar('10:05', 10.4, 10.6, 10.3, 10.55), // 窗口外，不得取
+    ];
+    const now10 = new Date('2026-11-21T10:01:00');
+    const t = evaluateOvernightExitAt10(bars, now10, '2026-11-21');
+    check(t != null && t.reason === 'overnight_exit', '到点返回 overnight_exit');
+    check(t != null && t.sellPrice === 10.4, `取窗口最后 bar 价 10.4（非最高10.5/窗口外10.55），实际 ${t?.sellPrice}`);
+    check(t != null && t.barDate === '2026-11-21 10:00:00', '触发 bar 为 10:00 那根');
+    const otherDay = bar('09:59', 10, 10.2, 9.9, 10.1); otherDay.date = '2026-11-20 09:59:00';
+    const t2 = evaluateOvernightExitAt10([otherDay], now10, '2026-11-21');
+    check(t2 === null, '跨日 bar 不计入窗口');
+  }
+
+  section('时点清仓接线 G3：平仓补丁为真实价、无近似标注、monitorClosed');
+  {
+    const r = makeRec({ date: '2026-11-20', strategyId: 'overnight-hold', strategyName: '隔夜持股法',
+      buyLow: 9.95, buyHigh: 10.05, stop: 9.5, target1: 10.8, target2: 11.0 });
+    r.buyTiming = 't_close';
+    r.trade.buyDate = '2026-11-20';
+    r.trade.buyPrice = 10;
+    const trigger = { reason: 'overnight_exit' as const, sellPrice: 10.4, barDate: '2026-11-21 10:00:00' };
+    const patch = buildIntradayClosePatch(r, trigger);
+    check(patch != null && patch.sellReason === 'overnight_exit' && patch.sellPrice === 10.4,
+      '补丁落真实卖价 10.4 + overnight_exit');
+    check((patch?.anomalies || []).includes('expiry_approx_price') === false,
+      '盘中真实价不标 expiry_approx_price');
+    check(patch?.monitorClosed === true && patch?.status === 'closed', '标 monitorClosed + closed');
+    check(patch?.sellDate === '2026-11-21' && patch?.holdDays === 1, '卖出日 T+1、持有1天');
+  }
+
+  section('时点清仓接线 G4：结算侧 MinuteBar→MinuteRow 转换');
+  {
+    const bars = [bar('09:35', 10, 10.2, 9.9, 10.1), bar('10:00', 10.4, 10.45, 10.3, 10.4)];
+    const rows = minuteBarsToExpiryRows(bars);
+    check(rows.length === 2 && rows[0].time === '0935' && rows[0].price === 10.1,
+      'date→HHMM、close→price 转换正确');
+    check(rows[1].time === '1000' && rows[1].price === 10.4, '10:00 bar 转换正确');
+    check(minuteBarsToExpiryRows([]).length === 0, '空数组安全返回空');
+  }
+
+  section('时点清仓接线 G5：端到端——传分钟线用真实价、不传走近似');
+  {
+    const r = makeRec({ date: '2026-11-20', strategyId: 'overnight-hold', strategyName: '隔夜持股法',
+      buyLow: 9.95, buyHigh: 10.05, stop: 9.5, target1: 10.8, target2: 11.0 });
+    r.buyTiming = 't_close';
+    const daily = [...HIST,
+      k('2026-11-20', 9.9, 10.0, 9.8, 10.0),
+      k('2026-11-21', 10.0, 10.4, 9.9, 10.2), // 收盘10.2，日K近似 (10.0+10.4)/2=10.2
+    ];
+    const noMin = simulateTrade(r, daily);
+    check(noMin.trade.sellReason === 'overnight_exit' && noMin.trade.sellPrice === 10.2 &&
+          noMin.trade.anomalies.includes('expiry_approx_price'), '不传分钟线 → 日K近似 10.2 + 标注');
+    const rows = minuteBarsToExpiryRows([bar('09:58', 10.1, 10.5, 10.0, 10.4), bar('10:00', 10.4, 10.45, 10.3, 10.4)]);
+    const withMin = simulateTrade(r, daily, { minuteBars: rows });
+    check(withMin.trade.sellPrice === 10.4 && !(withMin.trade.anomalies || []).includes('expiry_approx_price'),
+      `传分钟线 → 真实 10:00 价 10.4、无近似标注（实际 ${withMin.trade.sellPrice}/${withMin.trade.anomalies}）`);
+  }
+
+  section('时点清仓接线 G6：静态接线（结算侧接分钟线 + 盘中卖出端 + 粗筛不饿死）');
+  {
+    const rec = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+    check(rec.includes('minuteBarsToExpiryRows(dayBars)'), '结算侧把卖出日分钟线转换成 MinuteRow');
+    check(rec.includes('minuteBars: rows'), '结算侧把 minuteBars 传给 simulateTrade');
+    check(rec.includes("trade.sellReason === 'overnight_exit'"), '仅对时点清仓记录拉分钟线（不多余请求）');
+    check(rec.includes("includes('expiry_approx_price')"), '拉到真实价才采用，否则保留近似');
+    const mon = fs.readFileSync('src/hooks/useIntradayMonitor.ts', 'utf8');
+    check(mon.includes('evaluateOvernightExitAt10(dayBars, now, today)'), '盘中卖出端接入10:00时点清仓');
+    check(mon.includes('overnightDue') && mon.includes('10 * 60'), '粗筛对隔夜到点强制拉分钟线（不被饿死）');
+    check(mon.includes("r.strategyId === 'overnight-hold'"), '时点清仓限定隔夜战法');
+    const trig = fs.readFileSync('src/lib/intraday-trigger.ts', 'utf8');
+    check(trig.includes('export function evaluateOvernightExitAt10'), '时点清仓纯函数已导出');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -3508,6 +3601,7 @@ async function main() {
   runLimitUpTimingAssertion();
   await runLimitUpPerStrategyAssertion();
   runExpiryExitAssertion();
+  runIntradayExpiryWiringAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();

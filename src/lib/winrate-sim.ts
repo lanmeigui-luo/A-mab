@@ -350,6 +350,31 @@ function hhmmToMins(t: string | null | undefined): number | null {
   return h * 60 + m;
 }
 
+/**
+ * 【结算侧接分钟线】把按日切好的 1min bar（date='YYYY-MM-DD HH:MM:SS' + close）
+ * 转成 resolveExpiryExitPrice 需要的 MinuteRow（time='HHMM' + price）。
+ * 纯函数、结构输入，不依赖具体 bar 类型，便于结算侧与验收共用。
+ */
+export function minuteBarsToExpiryRows(
+  bars: Array<{ date: string; close: number }> | null | undefined,
+): MinuteRow[] {
+  if (!bars?.length) return [];
+  const out: MinuteRow[] = [];
+  for (const b of bars) {
+    const m = b.date.match(/(?:[T ])(\d{2}):(\d{2})/);
+    if (!m || !Number.isFinite(b.close)) continue;
+    out.push({
+      time: `${m[1]}${m[2]}`,
+      price: b.close,
+      cumVolume: 0,
+      cumAmount: 0,
+      avg: null,
+      vol: 0,
+    });
+  }
+  return out;
+}
+
 export interface ExpiryExitPrice {
   /** 成交价 */
   price: number;

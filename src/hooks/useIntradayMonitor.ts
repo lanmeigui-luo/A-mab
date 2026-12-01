@@ -40,7 +40,11 @@ import { useWinRateStore, getLiveRecords, type WinRateTradePatch } from './useWi
 import { fetchMinuteBars, toFullCode, extractOvernightConfirmedRecords } from './useWinRateRecorder';
 import { marketApi } from '../services/market';
 import { isWithinTradingHours, RECORD_CUTOFF_MINS, isWeekday } from '../lib/tradingTime';
-import { evaluateIntradayTrigger, buildIntradayClosePatch } from '../lib/intraday-trigger';
+import {
+  evaluateIntradayTrigger,
+  buildIntradayClosePatch,
+  evaluateOvernightExitAt10,
+} from '../lib/intraday-trigger';
 import { intradayCleanupFields } from '../lib/intraday-cleanup';
 import { isPlanTradable, isSameDayClose } from '../lib/trade-plan-validity';
 import {
@@ -159,7 +163,7 @@ interface CoarseResult {
  * 注意：粗筛是【每轮动态】的，不是一次性排除——high 单调升 / low 单调降，触及一旦发生 quote 极值
  * 就会反映，下一轮自然重新纳入，故不会漏票。
  */
-function coarseFilter(groups: Map<string, CodeGroup>, quotes: Map<string, Quote>): CoarseResult {
+function coarseFilter(groups: Map<string, CodeGroup>, quotes: Map<string, Quote>, now: Date): CoarseResult {
   const fetchCodes = new Set<string>();
   const directUnfilled: WinRateRecord[] = [];
   for (const [code, g] of groups) {
@@ -168,6 +172,15 @@ function coarseFilter(groups: Map<string, CodeGroup>, quotes: Map<string, Quote>
 
     // 卖出组：只要有一条可能已触发，就需要分钟线定序
     for (const r of g.sell) {
+      // 【时点清仓】隔夜持股到 10:00 后必须拉分钟线取窗口真实价，不能被「全天未触止盈」粗筛跳过
+      // （它恰恰是没触止盈的那批，untouched=true 会把时点清仓彻底饿死）。
+      const overnightDue =
+        (r.strategyId === 'overnight-hold' || isOvernightWindowRecord(r)) &&
+        now.getHours() * 60 + now.getMinutes() >= 10 * 60;
+      if (overnightDue) {
+        needFetch = true;
+        break;
+      }
       const untouched =
         q != null &&
         q.low != null &&
@@ -231,6 +244,7 @@ function processCode(
   group: CodeGroup,
   bars: MinuteBar[],
   today: string,
+  now: Date,
   lastCursor: Map<string, string>,
   updateTrade: (id: string, patch: WinRateTradePatch) => { ok: boolean; reason?: string },
   quotes: Map<string, Quote>,
@@ -246,21 +260,31 @@ function processCode(
   const q = quotes.get(code);
 
   // ── 卖出端 ──
-  if (newBars.length > 0) {
-    for (const r of group.sell) {
-      // 严格 T+1 双条件锁（第二处，用户明确要求与 getMonitable() 同时加）
-      if (!canSellToday(r, today)) continue;
-      const trigger = evaluateIntradayTrigger(newBars, {
-        stop: r.stop,
-        target1: r.target1,
-        target2: r.target2,
-      });
-      if (!trigger) continue;
-  // 第三道硬拦截：卖出行日期绝不能等于买入日；trigger.barDate 也要落在 today。
+  for (const r of group.sell) {
+    // 严格 T+1 双条件锁（第二处，用户明确要求与 getMonitable() 同时加）
+    if (!canSellToday(r, today)) continue;
+
+    // ① 止损/止盈触发（用 newBars 只判增量，避免重复判历史 bar）
+    const trigger = newBars.length > 0
+      ? evaluateIntradayTrigger(newBars, { stop: r.stop, target1: r.target1, target2: r.target2 })
+      : null;
+    if (trigger) {
+      // 第三道硬拦截：卖出行日期绝不能等于买入日；trigger.barDate 也要落在 today。
       if (isSameDayClose(r.trade.buyDate, trigger.barDate.slice(0, 10))) continue;
       if (trigger.barDate.slice(0, 10) !== today) continue;
       const patch = buildIntradayClosePatch(r, trigger);
       if (patch) updateTrade(r.id, patch);
+      continue;
+    }
+
+    // ② 【2026-12-01 时点清仓】隔夜持股法：10:00 到点、止损止盈均未触发 → 按 10:00 窗口真实价平仓。
+    //    用 dayBars（当日全量）找 10:00 窗口最后一根 bar；平仓后记录 closed 自动移出 sell 组，天然幂等。
+    if (r.strategyId === 'overnight-hold' || isOvernightWindowRecord(r)) {
+      const exit = evaluateOvernightExitAt10(dayBars, now, today);
+      if (exit && !isSameDayClose(r.trade.buyDate, exit.barDate.slice(0, 10))) {
+        const patch = buildIntradayClosePatch(r, exit);
+        if (patch) updateTrade(r.id, patch);
+      }
     }
   }
 
@@ -392,7 +416,8 @@ export function useIntradayMonitor(): void {
       if (!isWithinTradingHours()) return;
       // 盘中隔夜候选即时落库（仅 14:55~15:00 窗口生效，其余时段零开销）
       await syncOvernightCandidates();
-      const today = localDate();
+      const now = new Date();
+      const today = localDate(now);
       const sellRecs = getMonitable(today);
       const buyRecs = getPendingEntries(today);
       if (sellRecs.length === 0 && buyRecs.length === 0) return;
@@ -411,7 +436,7 @@ export function useIntradayMonitor(): void {
         }
       }
 
-      const { fetchCodes, directUnfilled } = coarseFilter(groups, quotes);
+      const { fetchCodes, directUnfilled } = coarseFilter(groups, quotes, now);
       const handledBuyIds = new Set<string>();
       for (const r of directUnfilled) {
         handledBuyIds.add(r.id);
@@ -426,12 +451,11 @@ export function useIntradayMonitor(): void {
         if (!alive) return;
         if (!fetchCodes.has(code)) continue;
         const bars = await fetchMinuteBars(code, 1, limit).catch(() => [] as MinuteBar[]);
-        processCode(code, group, bars, today, cursorRef.current, updateTrade, quotes, handledBuyIds);
+        processCode(code, group, bars, today, now, cursorRef.current, updateTrade, quotes, handledBuyIds);
       }
 
       // 3) 14:50 闸门：当天仍未触发买入的待买入记录 → 打软标记（status 保持 open），
       //    晚间日K兜底有权翻案复判，保证「绝对不漏票」。
-      const now = new Date();
       if (isWeekday(now) && now.getHours() * 60 + now.getMinutes() >= RECORD_CUTOFF_MINS) {
         for (const r of getPendingEntries(today)) {
           // 隔夜持股法 14:55 才扫描、14:57 才复核，14:50 闸门绝不能提前判死（2026-11-30 退化修复）

@@ -42,7 +42,9 @@ import {
   TRADE_RULE_VERSION,
   type StrategyWinRateConfig,
 } from '../domain/winrate-config';
-import { simulateTrade, canSettleRecord, type SimSuspensionRange } from '../lib/winrate-sim';
+import {
+  simulateTrade, canSettleRecord, minuteBarsToExpiryRows, type SimSuspensionRange,
+} from '../lib/winrate-sim';
 import {
   findAmbiguousCandidateDay,
   resolveAmbiguities,
@@ -620,7 +622,29 @@ export function useWinRateRecorder() {
           continue;
         }
         const ranges = buildSuspensionRanges(daily, refDates, rec.date);
-        const { trade } = simulateTrade(rec, daily, { suspensionRanges: ranges });
+        let { trade } = simulateTrade(rec, daily, { suspensionRanges: ranges });
+        // 【2026-12-01 时点清仓接分钟线】隔夜持股 T+1 若走到时点清仓（overnight_exit），
+        // 先拉卖出日 9:30-10:00 的 1min 线，用真实 10:00 价重算；拉不到才保留日K近似（带标注）。
+        // 只对命中 overnight_exit 的记录发请求，避免每笔结算都拉分钟线。
+        if (trade.sellReason === 'overnight_exit' && trade.sellDate != null) {
+          const code6 = String(rec.code ?? '').replace(/^(sh|sz|bj)/i, '').slice(-6);
+          const expiryBars = await fetchMinuteBars(code6, 1, 500).catch(() => [] as Awaited<ReturnType<typeof fetchMinuteBars>>);
+          const dayBars = expiryBars.filter(
+            (b) => b.date === trade.sellDate || b.date.startsWith(trade.sellDate + ' ') || b.date.startsWith(trade.sellDate + 'T'),
+          );
+          const rows = minuteBarsToExpiryRows(dayBars);
+          if (rows.length > 0) {
+            const withMinutes = simulateTrade(rec, daily, {
+              suspensionRanges: ranges,
+              minuteBars: rows,
+            });
+            // 仅在确实拿到时点价（非近似）时采用，否则保留原日K近似结果
+            if (withMinutes.trade.sellReason === 'overnight_exit' &&
+                !(withMinutes.trade.anomalies || []).includes('expiry_approx_price')) {
+              trade = withMinutes.trade;
+            }
+          }
+        }
         // Step-3 分钟线歧义消解：仅对「日K 歧义（ambiguous_intraday 且已排除分母）」记录登记候选日 + pending 元数据。
         // winrate-sim 是日K引擎，不碰分钟线；候选日用 findAmbiguousCandidateDay 复刻 sim ③ 复算，二者口径一致。
         let minuteResolve: MinuteResolveMeta | undefined;

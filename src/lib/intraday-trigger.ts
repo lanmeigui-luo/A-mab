@@ -65,6 +65,40 @@ function r2(x: number): number {
 }
 
 /**
+ * 【2026-12-01 时点清仓】隔夜持股法盘中到期判定（纯函数）。
+ *
+ * 触发条件（三件同时满足）：
+ *  1. 当前时刻 ≥ 10:00（隔夜持股要求次日 10:00 前清仓）；
+ *  2. 当日 09:30~10:00 窗口内存在真实 1min bar（否则无法给出真实时点价，交日K兜底）；
+ *  3. 调用方已确认盘中止损/止盈未触发（evaluateIntradayTrigger 返回 null）。
+ *
+ * 成交价取窗口内最后一根 bar 的 close（与日K兜底 resolveExpiryExitPrice 同口径，
+ * 不乐观取最高点）。返回 null 表示尚不满足，交由下一轮继续监控。
+ */
+export function evaluateOvernightExitAt10(
+  bars: MinuteBar[],
+  now: Date,
+  sellDate: string,
+): IntradayTrigger | null {
+  const mins = now.getHours() * 60 + now.getMinutes();
+  if (mins < 10 * 60) return null;
+
+  const dayBars = bars.filter(
+    (b) => b.date === sellDate || b.date.startsWith(sellDate + ' ') || b.date.startsWith(sellDate + 'T'),
+  );
+  const window = dayBars.filter((b) => {
+    const m = b.date.match(/(?:[T ])(\d{2}):(\d{2})/);
+    if (!m) return false;
+    const t = Number(m[1]) * 60 + Number(m[2]);
+    return t >= 9 * 60 + 30 && t <= 10 * 60 && Number.isFinite(b.close);
+  });
+  if (window.length === 0) return null;
+
+  const last = window[window.length - 1];
+  return { reason: 'overnight_exit', sellPrice: last.close, barDate: last.date };
+}
+
+/**
  * 由触发结果构建平仓补丁：落 sellReason / sellPrice / sellDate / returnPct / holdDays /
  * status='closed' / monitorClosed=true（透明度标记），并保留原 anomalies。
  * 注意：holdDays 用自然日近似（tradingDaysBetween 无 refTradingDates 时按自然日），
