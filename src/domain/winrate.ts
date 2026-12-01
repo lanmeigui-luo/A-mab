@@ -131,6 +131,7 @@ export type WinRateAnomaly =
   | 'intraday_unfilled'
   | 't_plus_1_violation' // 同日买卖，违反 T+1（已排除分母）
   | 'entry_time_window_exceeded' // 盘中条件达成，但触发时刻超出该战法允许的买入时间窗口（不买，留痕复盘）
+  | 'expiry_approx_price' // 时点清仓（如隔夜10:00）无分钟线，成交价用日K近似（(open+high)/2），非真实时点价
   | 'missing_plan_anomaly'; // 已买入但买卖计划残缺（买入区间/止损缺失） // 14:55 选中但 14:57 复核未成交（价格超出买入区间/停牌）
 
 /** 异常标注中文文案（唯一出处；逻辑层只用 key） */
@@ -154,6 +155,7 @@ export const ANOMALY_LABELS: Record<WinRateAnomaly, string> = {
   intraday_unfilled: '14:57 复核未成交（价格超出买入区间）',
   t_plus_1_violation: 'T+1 违规（同日买卖，已排除分母）',
   entry_time_window_exceeded: '触发超时，超出允许买入时间（本笔未买入）',
+  expiry_approx_price: '时点清仓无分钟线，卖价为日K近似（非真实时点价）',
   missing_plan_anomaly: '计划残缺（缺买入区间/止损，已排除分母）',
   high_open_over_target1: '高开越过目标一(未成交)',
 };

@@ -10,7 +10,10 @@
  *  - 歧义排除率统计断言
  *  - tradeTriggerPrice / tradeRuleNote 辅助函数
  */
-import { simulateTrade, locateBuyDayIndex, canSettleRecord, hasCloseReviewConclusion } from '../src/lib/winrate-sim';
+import {
+  simulateTrade, locateBuyDayIndex, canSettleRecord, hasCloseReviewConclusion,
+  getExpiryExitRule, resolveExpiryExitPrice,
+} from '../src/lib/winrate-sim';
 import { computeWinRateStats } from '../src/lib/winrate-stats';
 import {
   tradeTriggerPrice,
@@ -2833,6 +2836,100 @@ async function runLimitUpPerStrategyAssertion() {
   }
 }
 
+// ───────── 时点清仓与卖出优先级重构（2026-12-01「周期到期错位」修正） ─────────
+function runExpiryExitAssertion() {
+  section('时点清仓 E1：战法到期口径映射（隔夜10:00 / 常规收盘）');
+  {
+    const on = getExpiryExitRule('overnight-hold');
+    check(on.timed === true && on.endMins === 600, '隔夜持股 = 时点清仓，截止 10:00（600分）');
+    for (const id of ['ma-bull', 'trend-break', 'ultra-short', 'first-board', 'test']) {
+      const r = getExpiryExitRule(id);
+      check(r.timed === false, `${id} = 常规收盘价到期（零回归）`);
+    }
+  }
+
+  section('时点清仓 E2：有分钟线 → 取 09:30~10:00 窗口最后一根 bar 价');
+  {
+    const rule = getExpiryExitRule('overnight-hold');
+    const day = k('2026-01-02', 10.0, 10.6, 9.9, 10.4);
+    const bars = [
+      { time: '0925', price: 9.8, cumVolume: 1, cumAmount: 1, avg: null, vol: 1 },
+      { time: '0935', price: 10.2, cumVolume: 1, cumAmount: 1, avg: null, vol: 1 },
+      { time: '0958', price: 10.5, cumVolume: 1, cumAmount: 1, avg: null, vol: 1 },
+      { time: '1000', price: 10.45, cumVolume: 1, cumAmount: 1, avg: null, vol: 1 },
+      { time: '1005', price: 10.3, cumVolume: 1, cumAmount: 1, avg: null, vol: 1 }, // 窗口外，不得取
+    ];
+    const exit = resolveExpiryExitPrice(rule, day, bars as any);
+    check(exit.price === 10.45 && exit.approx === false,
+      `取 10:00 bar 价 10.45（非最高10.5、非窗口外10.3、非收盘10.4），实际 ${exit.price}`);
+  }
+
+  section('时点清仓 E3：无分钟线 → 日K近似 (open+high)/2 并标注');
+  {
+    const rule = getExpiryExitRule('overnight-hold');
+    const day = k('2026-01-02', 10.0, 10.4, 9.9, 10.1);
+    const exit = resolveExpiryExitPrice(rule, day, []);
+    check(exit.price === 10.2 && exit.approx === true,
+      `high>open 取中点 10.2（非收盘10.1），实际 ${exit.price}`);
+    check(exit.basis.includes('非真实时点价'), '近似口径写明非真实时点价');
+    const lowOpen = resolveExpiryExitPrice(rule, k('2026-01-02', 10.2, 10.2, 9.9, 10.0), []);
+    check(lowOpen.price === 10.2 && lowOpen.approx === true, 'high<=open 时取 open（不臆造冲高）');
+    const regular = resolveExpiryExitPrice(getExpiryExitRule('ma-bull'), day, []);
+    check(regular.price === 10.1 && regular.approx === false, '常规战法仍用收盘价 10.1');
+  }
+
+  section('时点清仓 E4：卖出优先级——到期日盘中止盈先于时点清仓');
+  {
+    const r = makeRec({ date: '2026-01-01', strategyId: 'overnight-hold', strategyName: '隔夜持股法',
+      buyLow: 9.95, buyHigh: 10.05, stop: 9.7, target1: 10.3, target2: 10.5 });
+    r.buyTiming = 't_close';
+    const daily = [...HIST,
+      k('2026-01-01', 9.9, 10.0, 9.8, 10.0),   // 记录日买入=收盘10.0
+      k('2026-01-02', 10.0, 10.4, 9.95, 10.2), // T+1 盘中触 target1=10.3，但不触 target2=10.5
+    ];
+    const { trade } = simulateTrade(r, daily);
+    check(trade.sellReason === 'target1' && trade.sellPrice === 10.3,
+      `盘中止盈优先于10:00清仓（实际 ${trade.sellReason}/${trade.sellPrice}）`);
+  }
+
+  section('时点清仓 E5：无触发 → 日K近似清仓 + 标注；一字板不清仓');
+  {
+    const r = makeRec({ date: '2026-01-01', strategyId: 'overnight-hold', strategyName: '隔夜持股法',
+      buyLow: 9.95, buyHigh: 10.05, stop: 9.5, target1: 10.8, target2: 11.0 });
+    r.buyTiming = 't_close';
+    const daily = [...HIST,
+      k('2026-01-01', 9.9, 10.0, 9.8, 10.0),
+      k('2026-01-02', 10.0, 10.4, 9.9, 10.2), // T+1 未触止盈止损，high=10.4
+    ];
+    const { trade } = simulateTrade(r, daily);
+    check(trade.sellReason === 'overnight_exit', `走时点清仓（实际 ${trade.sellReason}）`);
+    check(trade.sellPrice === 10.2, `卖价=日K近似 (10.0+10.4)/2=10.2（实际 ${trade.sellPrice}）`);
+    check(trade.anomalies.includes('expiry_approx_price'), '标注日K近似价');
+
+    // 一字缩量涨停：open=high=low=close 且涨幅≈10% → 允许持有，不强制清仓
+    const r2 = makeRec({ date: '2026-01-01', code: '600000', strategyId: 'overnight-hold', strategyName: '隔夜持股法',
+      buyLow: 9.95, buyHigh: 11.2, stop: 9.5, target1: 12, target2: 13 });
+    r2.buyTiming = 't_close';
+    const daily2 = [...HIST.slice(0, -1),
+      k('2025-12-31', 10, 10, 10, 10),
+      k('2026-01-01', 9.9, 10.0, 9.8, 10.0),   // 记录日收盘=10.0，买入价10.0
+      k('2026-01-02', 11.0, 11.0, 11.0, 11.0), // 一字板：11.0 相对前收10.0 = +10%
+    ];
+    const out2 = simulateTrade(r2, daily2);
+    check(out2.trade.status === 'open' && out2.trade.sellDate == null,
+      '一字缩量涨停允许持有，不强制清仓');
+  }
+
+  section('时点清仓 E6：文案接线（UI 可见近似标注）');
+  {
+    check(ANOMALY_LABELS.expiry_approx_price.includes('日K近似'), '异常文案含「日K近似」');
+    check(SELL_REASON_LABELS.overnight_exit.includes('日K近似'), '卖出原因文案含「日K近似」');
+    const sim = fs.readFileSync('src/lib/winrate-sim.ts', 'utf8');
+    check(sim.includes('④¾ 时点清仓') && sim.includes('不在开盘瞬间强平'), '优先级注释明确不在开盘强平');
+    check(sim.includes('resolveExpiryExitPrice(expiryRule, day, options.minuteBars)'), '引擎接入时点价纯函数');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -3410,6 +3507,7 @@ async function main() {
   runBuyRangeLabelAssertion();
   runLimitUpTimingAssertion();
   await runLimitUpPerStrategyAssertion();
+  runExpiryExitAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();

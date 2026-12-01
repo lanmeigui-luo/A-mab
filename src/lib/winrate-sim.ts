@@ -62,7 +62,12 @@
  *   ③ 盘中（开盘未触发、首可卖日无 T日标记、或非首可卖日）：
  *        双边触及（low≤stop 且 high≥target1）→ ambiguous_intraday（默认 excludedFromStats=true，排除分母）；
  *        单边 → low≤stop→stop_loss；high≥target2→target2；high≥target1→target1（按对应价成交）。
- *   ④ 持有周期到期：到达 holdDays.max 交易日 → 以当日收盘价成交，reason='hold_expired'。
+ *   ④½ 收盘确认动态规则：以上均未触发 → 按收盘价判战法专属动态离场（隔夜持股已迁到④¾）。
+ *   ④¾ 时点清仓（隔夜持股法）：T+1 持有满1天 → 按 10:00 时点价了结，reason='overnight_exit'，
+ *      有分钟线取 09:30~10:00 窗口最后一根 bar 价；无分钟线用日K近似 (open+high)/2 并标
+ *      anomaly='expiry_approx_price'（见 resolveExpiryExitPrice）。一字缩量涨停允许持有。
+ *   ⑤ 持有周期到期：常规战法到达 holdDays.max 交易日 → 按当日收盘价成交，reason='hold_expired'。
+ *      ④¾/⑤ 都**不在开盘瞬间强平**——最后一天 9:30 开盘后 ①②③④ 先判，都未触发才到期了结。
  *
  * 【买入当日（T日）触发 与 T+1 首可卖日 关系】
  *   - T日单边触发 + T+1 首可卖日开盘未跳空 → tplus1_*（按首可卖日开盘价成交，计入分母）。
@@ -293,20 +298,100 @@ function dynamicExitReason(
         (ma5 != null && day.close < ma5)
         ? 'volume_price_divergence'
         : null;
-    // 隔夜强制清仓（日K近似）：10:00 时点无法判定，按首可卖日收盘离场；
-    // 仅「一字缩量涨停」按 sellRules 允许持有。
-    case 'overnight-hold': {
-      const oneWordLimit =
-        limitPrice != null &&
-        day.open >= limitPrice &&
-        day.open === day.high &&
-        day.high === day.low &&
-        day.low === day.close;
-      return oneWordLimit ? null : 'overnight_exit';
-    }
+    // 【2026-12-01 时点清仓重构】隔夜持股法的「次日 10:00 前清仓」不再走收盘确认动态规则：
+    // 它是周期到期（holdMax=1）的时点了结，必须按 10:00 时点价成交，统一交给下方 ⑤ 周期到期分支
+    // 用 resolveExpiryExitPrice 处理（有分钟线取窗口价、无分钟线日K近似+标注）。
+    // 若在此按 day.close 触发 overnight_exit，会系统性丢掉 9:30-10:00 的冲高收益。
+    case 'overnight-hold':
+      return null;
     default:
       return null; // 未启用战法 / 无动态规则，保持原有固定判定
   }
+}
+
+/**
+ * 【2026-12-01 时点清仓】持有周期到期的成交价口径。
+ *
+ * 实盘里「周期最后一天」不是 9:30 开盘瞬间按开盘价平仓——开盘后仍要先走
+ * ①开盘跳空 → ②盘中止损/止盈 → ③盘中动态规则；只有都未触发，才在**到期时点**强制了结：
+ *  - 常规战法（无指定时点）：到 14:50 尾盘仍未触发 → 按当日收盘价成交（原 hold_expired 口径不变）；
+ *  - 隔夜持股法：持有 1 天、要求次日 10:00 前清仓 → 到期时点 = 10:00，
+ *    有分钟线时取 09:30~10:00 窗口内最后一根 bar 的价（真实时点价）；
+ *    无分钟线时用日K近似 (open+high)/2（high>open 时截取一半冲高，避免无脑按 open 卖），
+ *    并标注 anomaly='expiry_approx_price'（非真实时点价，供复盘）。
+ */
+export interface ExpiryExitRule {
+  /** 是否为时点清仓（true=截止到指定时刻，false=尾盘收盘价到期） */
+  timed: boolean;
+  /** 时点清仓截止分钟（自 00:00 起算），仅 timed=true 有效 */
+  endMins?: number;
+  /** 口径说明（写入 buy/sell 审计） */
+  note: string;
+}
+
+/** 战法 → 周期到期成交价口径；未列出的战法一律按尾盘收盘价到期（零回归） */
+export function getExpiryExitRule(strategyId: string | null | undefined): ExpiryExitRule {
+  if (strategyId === 'overnight-hold') {
+    return {
+      timed: true,
+      endMins: 10 * 60, // 次日 10:00 前强制清仓
+      note: '隔夜持股法：次日 10:00 前清仓，有分钟线取 09:30~10:00 窗口价，无分钟线用日K近似',
+    };
+  }
+  return { timed: false, note: '周期到期按当日收盘价成交' };
+}
+
+/** HHMM 字符串 → 自 00:00 起算分钟数；非法返回 null */
+function hhmmToMins(t: string | null | undefined): number | null {
+  if (typeof t !== 'string' || !/^\d{3,4}$/.test(t)) return null;
+  const h = Number(t.slice(0, -2));
+  const m = Number(t.slice(-2));
+  if (!Number.isFinite(h) || !Number.isFinite(m) || h > 23 || m > 59) return null;
+  return h * 60 + m;
+}
+
+export interface ExpiryExitPrice {
+  /** 成交价 */
+  price: number;
+  /** 是否为日K近似（无分钟线） */
+  approx: boolean;
+  /** 口径说明 */
+  basis: string;
+}
+
+/**
+ * 计算时点清仓的成交价（纯函数，供引擎与验收共用）。
+ *  - 有当日分钟线且在截止时点前有 bar → 取窗口内最后一根 bar 的 price（真实时点价，不乐观取最高）；
+ *  - 无分钟线 / 窗口内无 bar → 日K近似：high>open 取 (open+high)/2（截取一半冲高），否则取 open；
+ *  - 日K近似时 approx=true，调用方据此标注 anomaly='expiry_approx_price'。
+ */
+export function resolveExpiryExitPrice(
+  rule: ExpiryExitRule,
+  day: KlineRow,
+  minuteBars?: MinuteRow[] | null,
+): ExpiryExitPrice {
+  if (!rule.timed || rule.endMins == null) {
+    return { price: day.close, approx: false, basis: '周期到期按当日收盘价成交' };
+  }
+  const windowBars = (minuteBars ?? []).filter((b) => {
+    const mins = hhmmToMins(b.time);
+    return mins != null && mins <= rule.endMins! && mins >= 9 * 60 + 30 && Number.isFinite(b.price);
+  });
+  if (windowBars.length > 0) {
+    const last = windowBars[windowBars.length - 1];
+    return {
+      price: round2(last.price),
+      approx: false,
+      basis: `时点清仓：取 09:30~10:00 窗口最后一根 bar(${last.time}) 价 ${round2(last.price)}`,
+    };
+  }
+  // 日K近似：不对标最高点（幸存者偏差），截取 open~high 的一半冲高
+  const approxPrice = day.high > day.open ? (day.open + day.high) / 2 : day.open;
+  return {
+    price: round2(approxPrice),
+    approx: true,
+    basis: `时点清仓无分钟线，按日K近似 (open+high)/2=${round2(approxPrice)}（非真实时点价）`,
+  };
 }
 
 /**
@@ -850,7 +935,40 @@ export function simulateTrade(
       break;
     }
 
-    // ⑤ 持有周期到期（按战法持有上限自动了结）
+    // ④¾ 时点清仓（隔夜持股法：T+1 的 10:00 前强制了结）——【2026-12-01 时点清仓重构】
+    //    这是「持有1天到期的时点价了结」，触发条件用战法固有规则 daysHeld>=1（不依赖记录里的
+    //    holdMax 字段，兼容老记录），排在 ①②③④ 之后：最后一天开盘后先判跳空/止损/止盈，
+    //    都没触发才按 10:00 时点价平仓，绝不在 9:30 开盘瞬间按 open 强平。
+    {
+      const expiryRule = getExpiryExitRule(record.strategyId);
+      if (expiryRule.timed && daysHeld >= 1) {
+        // 隔夜持股「一字缩量涨停」按 sellRules 允许持有（一字板也卖不掉），判据与原实现一致。
+        const prevK = dailyK[i - 1];
+        const oneWordLimit =
+          prevK != null &&
+          prevK.close > 0 &&
+          day.open === day.high &&
+          day.high === day.low &&
+          day.low === day.close &&
+          (day.close - prevK.close) / prevK.close >= getLimitPct(code, isST) - LIMIT_TOLERANCE;
+        if (oneWordLimit) continue; // 维持持仓，下一交易日再判
+
+        const exit = resolveExpiryExitPrice(expiryRule, day, options.minuteBars);
+        sellDayIdx = i;
+        sellPrice = exit.price;
+        sellReason = 'overnight_exit';
+        excluded = false;
+        if (exit.approx && !anomalies.includes('expiry_approx_price')) {
+          anomalies.push('expiry_approx_price');
+        }
+        break;
+      }
+    }
+
+    // ⑤ 持有周期到期（常规战法按战法持有上限自动了结）——原口径零回归
+    //    卖出优先级：①开盘跳空 → ②T日标记/tplus1 → ③盘中双边歧义 → ④盘中单边 →
+    //    ④½收盘确认动态规则 → ④¾时点清仓 → ⑤周期到期。到期的最后一天，9:30 开盘后
+    //    前面 ①②③④ 先判，都没触发才在 ⑤ 按当日收盘价了结，绝不在开盘瞬间按 open 强平。
     if (holdMax != null && daysHeld >= holdMax) {
       sellDayIdx = i;
       sellPrice = day.close;
