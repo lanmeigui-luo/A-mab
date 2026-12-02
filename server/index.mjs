@@ -979,7 +979,17 @@ async function marketTurnover() {
     if (p === '/api/capability') {
       try {
         const raw = await readFile(new URL('../capability-matrix.json', import.meta.url), 'utf8');
-        return json(res, 200, { ok: true, matrix: JSON.parse(raw) });
+        const matrix = JSON.parse(raw);
+        // 【2026-12-02】注入动态健康状态：矩阵字段来源是静态架构文档，
+        // 但"当前源是否健康"必须来自阶段3的实时状态机，不能在JSON里写死。
+        matrix.sourceHealth = Object.fromEntries(
+          Object.entries(sourceStates).map(([id, st]) => [id, {
+            state: st.state,
+            label: statusLabel(id, st),
+            consecutiveFailures: st.consecutiveFailures,
+          }]),
+        );
+        return json(res, 200, { ok: true, matrix });
       } catch (e) {
         return json(res, 200, { ok: false, reason: '能力矩阵读取失败：' + String(e.message || e) });
       }

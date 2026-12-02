@@ -65,6 +65,8 @@ sidecar_run.out
 # sidecar 运行时动态刷新的行业映射数据（服务进程持续重写，不进版本库）
 sidecar/board_map.json
 
+# capability-matrix.json 是矩阵页的数据源（产品配置，需进仓库；2026-12-02 从忽略列表移除）
+
 # 本地探测 / 验证脚本与产物（非应用一部分，不进仓库）
 __asar_list.txt
 __investigate.cjs
@@ -73,6 +75,5 @@ probe_board.py
 probe_em_direct.py
 scan_tdx.py
 diag_pool.py
-capability-matrix.json
 probe_akshare_result*.json
 probe_board_result.json

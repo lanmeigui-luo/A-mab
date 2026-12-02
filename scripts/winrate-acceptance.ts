@@ -3346,6 +3346,58 @@ function runThreeRealismFixesAssertion() {
   }
 }
 
+// ───────── 数据源能力矩阵真实性（2026-12-02：分轨后更新） ─────────
+function runCapabilityMatrixAssertion() {
+  section('矩阵 M1：静态 JSON 已更新到真实架构（无旧 TDX MCP 描述）');
+  {
+    const raw = fs.readFileSync('capability-matrix.json', 'utf8');
+    const m = JSON.parse(raw);
+    check(!raw.includes('tdx_mcp') && !raw.includes('tdx_quotes'), '移除旧 TDX MCP / tdx_quotes 字段');
+    check(m.sources.some((s: any) => s.id === 'pytdx' && s.role === '已替换'),
+      'pytdx 仅作历史记录且标注已替换');
+    check(m.sources.some((s: any) => s.id === 'eltdx' && s.role.includes('批量任务主源')),
+      'eltdx 标注为批量任务主源');
+    check(m.meta?.trackLegend && m.meta.trackLegend.interactive && m.meta.trackLegend.batch,
+      'meta 含交互/批量分轨说明');
+  }
+
+  section('矩阵 M2：关键字段来源改对（资金流/封单/量比/换手率）');
+  {
+    const m = JSON.parse(fs.readFileSync('capability-matrix.json', 'utf8'));
+    const f = (id: string) => m.fields.find((x: any) => x.id === id);
+    const main = f('main_net_inflow');
+    check(main?.primarySource.includes('akshare') && !main?.primarySource.includes('tdx'),
+      `主力净流入来源=AkShare东财（实际 ${main?.primarySource}）`);
+    check(main?.note.includes('不是 TDX'), '主力净流入说明明确"不是TDX"');
+    const seal = f('seal_strength');
+    check(seal?.primarySource.includes('akshare') && seal?.primarySource.includes('eltdx'),
+      '封单来源=东财涨停池+TDX五档双源');
+    const vr = f('vol_ratio');
+    check(vr?.status === 'derived' && vr?.primarySource.includes('自算'), '量比标为派生/自算（非直供）');
+    const turn = f('turnover_rate');
+    check(turn?.status === 'fallback' && turn?.primarySource.includes('tencent'), '换手率标为腾讯补充源');
+    const bid = f('bid_ask');
+    check(bid?.primarySource.includes('eltdx'), '五档来自 eltdx（腾讯/新浪无）');
+    const price = f('price_now');
+    check(price?.primarySource.includes('tencent') && price?.primarySource.includes('eltdx'),
+      '现价标注交互腾讯/批量TDX分轨');
+  }
+
+  section('矩阵 M3：后端注入动态健康状态 + 前端接线');
+  {
+    const idx = fs.readFileSync('server/index.mjs', 'utf8');
+    check(idx.includes("matrix.sourceHealth = Object.fromEntries"), '/api/capability 注入状态机数据');
+    check(idx.includes('statusLabel(id, st)'), '健康 label 来自状态机（非硬编码）');
+    const ty = fs.readFileSync('src/services/market.ts', 'utf8');
+    check(ty.includes('sourceHealth?: Record<string,'), '前端类型声明 sourceHealth');
+    const cx = fs.readFileSync('src/components/CapabilityMatrix.tsx', 'utf8');
+    check(cx.includes('matrix.sourceHealth'), '组件读取动态健康状态');
+    check(cx.includes('s.state === \'DOWN\''), '按状态渲染 chip 颜色');
+    check(cx.includes('trackLegend'), '组件展示分轨规则');
+    check(!cx.includes('阶段 0 探测结果'), '副标题已去掉"阶段0"过时描述');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -3929,6 +3981,7 @@ async function main() {
   await runTdxAdaptAssertion();
   await runSourceHealthAssertion();
   runThreeRealismFixesAssertion();
+  runCapabilityMatrixAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();

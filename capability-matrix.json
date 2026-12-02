@@ -1,0 +1,261 @@
+{
+  "meta": {
+    "schemaVersion": "2.0",
+    "project": "A股博弈雷达",
+    "stage": "数据源分轨后真实架构（阶段1-3落地）",
+    "generatedAt": "2026-12-02T14:40:00+08:00",
+    "probeSample": {
+      "sh": "600519 贵州茅台",
+      "board": "行业板块（AkShare 同花顺/新浪）",
+      "probeDate": "2026-12-02"
+    },
+    "marketSession": "盘中验证（2026-12-02）",
+    "architectureNote": "2026-12-02 完成数据源分轨：轨道A交互走腾讯(HTTP+缓存,秒开)、轨道B批量走TDX(eltdx直连,防限流+五档/复权)、轨道C宏观走AkShare/东财/新浪(TDX不提供)。本矩阵已按真实架构更新，替换阶段0的旧 TDX MCP 描述。",
+    "trackLegend": {
+      "interactive": "轨道A 交互：自选股轮询/个股详情/明细K线/少量报价 → 腾讯主源，新浪→TDX降级",
+      "batch": "轨道B 批量：盘中60秒监控/全市场扫描/隔夜14:55-14:57复核 → TDX(eltdx)主源，腾讯(限流)→新浪降级",
+      "macro": "轨道C 宏观：大盘涨跌家数/成交额/板块热力/涨停池/资金流 → AkShare·东财·新浪，保持现状"
+    },
+    "statusLegend": {
+      "available": "主源直接提供",
+      "derived": "主源可计算获得",
+      "fallback": "需补充源",
+      "notProbed": "未探测/未验证",
+      "notSupported": "明确不提供"
+    },
+    "sourceLatencyNote": "延迟列为空表示未做多轮打点测量；elapsedMs 为单次接口内部耗时，不含网络往返，不能等同端到端延迟。",
+    "priceUnitRule": "通达信行情与K线价格字段均为元（小数）。禁止统一按整数÷1000换算。",
+    "revision": {
+      "v1.1": "阶段0探测：确认板块成分股主源可用（曾误判）。",
+      "v2.0": "2026-12-02 数据源分轨后重写：pytdx 行情接口失效→eltdx 3.3.7；TDX MCP 会话内工具不再作为主源；所有字段按真实来源(腾讯/eltdx/AkShare东财/新浪)更新；标注交互/批量分轨；新增动态健康状态维度。"
+    }
+  },
+  "sources": [
+    {
+      "id": "eltdx",
+      "name": "通达信 eltdx 3.3.7",
+      "role": "轨道B 批量任务主源",
+      "installed": true,
+      "reachable": true,
+      "coverage": "A股(含北交所920)/指数；日/周/月/1-60分K；五档盘口；原生qfq/hfq复权",
+      "note": "本机 tdx/server.py:8789 用 eltdx 直连通达信服务器(TdxClient.from_hosts(probe_hosts=True)自动探测46台,池12)。2026-12-02 从失效的 pytdx 迁移（pytdx行情返回空/K线报错）。交互场景默认不走它（TCP直连延迟高于HTTP+缓存的腾讯），仅批量与腾讯+新浪都挂时兜底。"
+    },
+    {
+      "id": "tencent",
+      "name": "腾讯财经 HTTP",
+      "role": "轨道A 交互主源 + 通用补充源",
+      "installed": true,
+      "reachable": true,
+      "coverage": "实时报价/名称/换手率/流通市值/PE/涨跌幅/原生复权K线/分时",
+      "note": "自选股轮询、个股详情、明细K线等交互请求走腾讯（<300ms,秒开）。TDX主源场景下也由腾讯补齐名称/换手率/市值/PE（TDX行情接口不提供这些）。"
+    },
+    {
+      "id": "sina",
+      "name": "新浪财经 HTTP",
+      "role": "二级降级通道",
+      "installed": true,
+      "reachable": true,
+      "coverage": "实时报价（不解析成交量）/板块列表/龙虎榜/涨停池",
+      "note": "腾讯不可用时降级；新浪不解析成交量，成交量字段会缺失。"
+    },
+    {
+      "id": "akshare_eastmoney",
+      "name": "AkShare（东财/同花顺/新浪路径）",
+      "role": "轨道C 宏观与板块 + 资金流",
+      "installed": true,
+      "reachable": true,
+      "coverage": "涨停池/炸板池/昨日涨停池/跌停池/板块列表与成分/资金流排名/人气榜/龙虎榜",
+      "note": "本机 sidecar:8788。东财push2域名历史曾不可达；涨停池等 *_em 接口当前实测可用（涨停池42只/连板结构39只）。主力净流入、封单金额来自此源（东财涨停池），不是 TDX。"
+    },
+    {
+      "id": "efinance",
+      "name": "efinance 0.5.9",
+      "role": "备用补充源",
+      "installed": true,
+      "reachable": false,
+      "note": "底层同为东财接口，本机网络历史不可达；板块成分/资金流备用。",
+      "targets": ["板块成分股(备用)", "分钟级资金流", "龙虎榜明细"]
+    },
+    {
+      "id": "pytdx",
+      "name": "pytdx（已废弃）",
+      "role": "已替换",
+      "installed": true,
+      "reachable": false,
+      "note": "2026-12-02 实测行情接口失效：报价返回空数组、日K/1min抛 TdxFunctionCallError（仅除权可用）。已由 eltdx 替换，保留仅作历史记录。"
+    }
+  ],
+  "fields": [
+    {
+      "id": "price_now", "category": "行情", "field": "现价", "status": "available",
+      "primarySource": "tencent(交互) / eltdx(批量)", "endpoint": "/api/quote", "path": "腾讯 qt.gtimg.cn / TDX /quotes",
+      "unit": "元", "scale": 1, "refreshInterval": "交互3-5秒 / 批量60秒", "coverage": "100%",
+      "note": "轨道A交互走腾讯(腾讯主源)；轨道B批量走eltdx。这是分轨的核心字段。"
+    },
+    {
+      "id": "price_change_pct", "category": "行情", "field": "涨跌幅", "status": "available",
+      "primarySource": "tencent(交互) / eltdx(批量)", "endpoint": "/api/quote", "path": "腾讯 changePct / TDX changePct",
+      "unit": "%", "scale": 1, "refreshInterval": "交互3-5秒 / 批量60秒", "coverage": "100%",
+      "note": "红涨绿跌映射。盘前price=0时changePct置null，不伪造-100%。"
+    },
+    {
+      "id": "volume_amount", "category": "行情", "field": "成交量 / 成交额", "status": "available",
+      "primarySource": "tencent(交互) / eltdx(批量)", "endpoint": "/api/quote", "path": "volume(手) / amountYuan(元)",
+      "unit": "手 / 元", "scale": 1, "refreshInterval": "交互3-5秒 / 批量60秒", "coverage": "100%",
+      "note": "新浪降级通道不解析成交量，成交量会缺失。禁止二次换算。"
+    },
+    {
+      "id": "turnover_rate", "category": "行情", "field": "换手率", "status": "fallback",
+      "primarySource": "tencent（补充源）", "endpoint": "/api/quote", "path": "腾讯 turnoverRate",
+      "unit": "%", "scale": 1, "refreshInterval": "交互3-5秒", "coverage": "100%",
+      "note": "TDX行情接口不提供换手率，由腾讯补充源补齐；TDX主源记录中该字段来自腾讯。"
+    },
+    {
+      "id": "vol_ratio", "category": "行情", "field": "量比", "status": "derived",
+      "primarySource": "自算 + TDX /volratio", "endpoint": "TDX /volratio", "path": "当前分钟均量/过去5日同时段均量",
+      "unit": "倍", "scale": 1, "refreshInterval": "请求时拉取", "coverage": "100%",
+      "note": "腾讯/TDX报价接口均无真实量比字段。战法用 ind.volRatio20=今量/20日均量 近似；TDX可用时 /volratio 端点算真实同时段量比（超短线优先用之，降级标'量比降级'）。"
+    },
+    {
+      "id": "bid_ask", "category": "行情", "field": "五档盘口 / 买一封单", "status": "available",
+      "primarySource": "eltdx（批量）", "endpoint": "TDX /quotes + /depth", "path": "buy_levels/sell_levels 各5档(price/volume)",
+      "unit": "元 / 手", "scale": 1, "refreshInterval": "批量60秒", "coverage": "100%",
+      "note": "腾讯/新浪均无五档。TDX五档买一价×量=真实封单金额，打板战法 computeSealPctFromBidAsk 用之；盘前值为0属正常（无当日成交）。"
+    },
+    {
+      "id": "kline_periods", "category": "K线", "field": "多周期 K 线", "status": "available",
+      "primarySource": "eltdx(批量) / tencent(交互)", "endpoint": "/api/kline", "path": "day/1min/5min/15min/30min/60min",
+      "unit": "元 / 手 / 元", "scale": 1, "refreshInterval": "请求时拉取", "coverage": "100%",
+      "note": "轨道A交互K线走腾讯(原生复权,HTTP快)；轨道B批量走TDX。北交所920号段已正确解析(market=2)。"
+    },
+    {
+      "id": "kline_adjust", "category": "K线", "field": "复权方式", "status": "available",
+      "primarySource": "eltdx（原生） / tencent", "endpoint": "/api/kline?adjust=qfq|hfq", "path": "eltdx bars.get(adjust) scale+offset",
+      "unit": "因子", "scale": 1, "refreshInterval": "请求时拉取", "coverage": "日线100%",
+      "note": "eltdx 原生支持 qfq/hfq（实测 hfq 价与不复权差异正确）；分钟线原生不复权。腾讯降级可能不复权——除权日需谨慎，战法对降级票标注。"
+    },
+    {
+      "id": "main_net_inflow", "category": "资金", "field": "主力净流入", "status": "available",
+      "primarySource": "akshare（东财路径）", "endpoint": "/api/fund-rank → sidecar /fund/rank", "path": "AkShare stock_fund_flow_concept/industry(symbol=即时) 净额",
+      "unit": "亿元", "scale": 1, "refreshInterval": "60秒缓存", "coverage": "全市场排名",
+      "note": "重要更正：主力净流入不是 TDX 提供！来自 sidecar 的 AkShare 东财资金流排名（stock_fund_flow_*，净额单位亿元），前端 fundNet 与超短线'主力净流入>0'判定均基于此。"
+    },
+    {
+      "id": "large_order_net", "category": "资金", "field": "大单净额", "status": "notProbed",
+      "primarySource": "akshare（东财路径）", "endpoint": "sidecar /fund/rank", "path": "资金流表分层（如可用）",
+      "unit": "元", "scale": 1, "refreshInterval": "60秒", "coverage": "排名维度",
+      "note": "当前系统只消费资金流排名的净额（主力净额），未逐票分层消费大单/超大单明细。"
+    },
+    {
+      "id": "seal_strength", "category": "资金", "field": "封单强度 / 封单金额", "status": "available",
+      "primarySource": "akshare（东财涨停池）+ eltdx（五档）", "endpoint": "sidecar /market/limitup + TDX /quotes", "path": "涨停池'封板资金' / TDX买一量×价",
+      "unit": "元", "scale": 1, "refreshInterval": "批量60秒", "coverage": "涨停股",
+      "note": "封单金额来自 AkShare 东财涨停池（stock_zt_pool_em 的'封板资金'）；TDX五档买一量×价是另一路真实封单（实测两者高度吻合）。首板'封单>流通市值3%'优先用TDX五档，涨停池降级。"
+    },
+    {
+      "id": "dragon_tiger", "category": "龙虎榜", "field": "上榜记录 / 席位", "status": "available",
+      "primarySource": "akshare（新浪路径）", "endpoint": "sidecar", "path": "stock_lhb_detail_daily_sina",
+      "unit": "万元", "scale": 1, "refreshInterval": "盘后更新", "coverage": "上榜股票",
+      "note": "由 AkShare 新浪龙虎榜提供（实测81行/1765ms）；非 TDX。"
+    },
+    {
+      "id": "auction_gap", "category": "竞价", "field": "竞价高开幅度 / 竞价量比", "status": "derived",
+      "primarySource": "自算", "endpoint": "/api/quote", "path": "(今开-昨收)/昨收",
+      "unit": "%", "scale": 1, "refreshInterval": "9:15-9:25", "coverage": "全部",
+      "note": "无独立竞价字段，高开幅度自算；竞价量比需分钟量推算。"
+    },
+    {
+      "id": "intraday_avg_line", "category": "分时", "field": "分时均价线 / 尾盘抢筹", "status": "derived",
+      "primarySource": "自算（腾讯分时/TDX分钟K）", "endpoint": "/api/minute + TDX /intraday", "path": "累计成交额/(累计量×100)",
+      "unit": "元", "scale": 1, "refreshInterval": "5秒", "coverage": "全部",
+      "note": "分时均价线自算；隔夜持股法'水上比例/偏离均价'判定基于此。"
+    },
+    {
+      "id": "board_quote", "category": "板块", "field": "板块实时行情（涨跌幅/资金/涨跌家数）", "status": "available",
+      "primarySource": "akshare（同花顺/新浪）", "endpoint": "sidecar /board/list", "path": "stock_board_industry_summary_ths / stock_sector_spot",
+      "unit": "点 / 元 / %", "scale": 1, "refreshInterval": "30秒", "coverage": "行业/概念板块",
+      "note": "轨道C宏观，TDX不提供板块数据。同花顺板块列表含涨跌家数、净流入、领涨股。"
+    },
+    {
+      "id": "board_constituents", "category": "板块", "field": "板块成分股", "status": "available",
+      "primarySource": "akshare（新浪）", "endpoint": "sidecar /board/cons + /board/map", "path": "stock_sector_detail / board_map",
+      "unit": null, "scale": 1, "refreshInterval": "30秒 / 6小时缓存", "coverage": "84板块/5636只映射",
+      "note": "轨道C宏观，走AkShare新浪板块成分（含PE/PB/市值/换手）。TDX不提供板块成分。"
+    },
+    {
+      "id": "board_sub_concept", "category": "板块", "field": "细分概念 / 标签", "status": "derived",
+      "primarySource": "akshare（同花顺概念名）", "endpoint": "sidecar /board/belong", "path": "stock_board_concept_name_ths",
+      "unit": null, "scale": 1, "refreshInterval": "6小时缓存", "coverage": "375概念名",
+      "note": "同花顺概念名与代码映射；涨停池'涨停原因'提供多标签。"
+    },
+    {
+      "id": "sentiment_limitup", "category": "情绪", "field": "涨停池 / 连板高度 / 板型", "status": "available",
+      "primarySource": "akshare（东财涨停池）", "endpoint": "sidecar /market/limitup", "path": "stock_zt_pool_em",
+      "unit": "只 / 板", "scale": 1, "refreshInterval": "60秒", "coverage": "全市场涨停股",
+      "note": "轨道C宏观。连板结构(连板数/炸板次数/封板时间/封板资金)来自东财涨停池，连板晋级战法的真实依据。"
+    },
+    {
+      "id": "sentiment_ratio", "category": "情绪", "field": "炸板率 / 晋级率", "status": "available",
+      "primarySource": "akshare（东财涨停/炸板池）", "endpoint": "sidecar /market/limitup", "path": "stock_zt_pool_zbgc_em / previous_em / dtgc_em",
+      "unit": "只 / %", "scale": 1, "refreshInterval": "60秒", "coverage": "全市场",
+      "note": "炸板池/昨日涨停池/跌停池由AkShare东财提供。"
+    },
+    {
+      "id": "popularity", "category": "热度", "field": "人气排名 / 板块热度", "status": "available",
+      "primarySource": "akshare", "endpoint": "sidecar", "path": "stock_hot_rank_em",
+      "unit": null, "scale": 1, "refreshInterval": "60秒", "coverage": "TOP100",
+      "note": "AkShare人气榜（实测100行）。"
+    },
+    {
+      "id": "financials", "category": "财务", "field": "上市日期 / 股本 / 财务概览", "status": "available",
+      "primarySource": "eltdx（TDX财务）", "endpoint": "TDX /finance", "path": "ipo_date / liutongguben / zongguben",
+      "unit": "元 / 股", "scale": 1, "refreshInterval": "24小时缓存", "coverage": "100%",
+      "note": "TDX财务接口是本项目唯一能给出精确上市日期的通道，用于'上市不足N天次新股'硬排除。三大报表未在本系统消费。"
+    },
+    {
+      "id": "earnings_disclosure_window", "category": "财务", "field": "财报披露期", "status": "notSupported",
+      "primarySource": "—", "endpoint": "—", "path": null, "unit": null, "scale": null,
+      "refreshInterval": null, "coverage": "0%",
+      "note": "无任何可用数据源判定个股财报披露窗口（AkShare *_em 依赖东财受限）。隔夜持股法该排除条件未启用，如实标注'财报披露期未纳入'。"
+    },
+    {
+      "id": "events", "category": "事件", "field": "公告 / 新闻 / 监管 / 减持", "status": "notSupported",
+      "primarySource": "—", "endpoint": "—", "path": null, "unit": null, "scale": null,
+      "refreshInterval": null, "coverage": "0%",
+      "note": "事件驱动战法 available=false：财联社电报/巨潮公告/雪球人气榜均不可用，不产生任何信号，不用推断值冒充真实事件。"
+    },
+    {
+      "id": "northbound", "category": "资金", "field": "北向资金", "status": "notProbed",
+      "primarySource": "—", "endpoint": "—", "path": null, "unit": null, "scale": null,
+      "refreshInterval": null, "coverage": "0%",
+      "note": "未探测；AkShare stock_hsgt_* 依赖东财，本机受限。"
+    }
+  ],
+  "environmentFindings": [
+    {
+      "issue": "pytdx 行情接口失效（2026-12-02 实测）",
+      "evidence": "报价返回空数组(reason=null)、日K/1min抛 TdxFunctionCallError；8台117.34.114.x服务器底层验证同样报错；仅xdxr除权可用",
+      "impact": "旧 pytdx 主源无法提供任何行情/K线",
+      "workaround": "迁移 eltdx 3.3.7（官方PyPI），probe_hosts自动探测46台服务器，实测报价/五档/多周期K线/复权全通"
+    },
+    {
+      "issue": "东方财富 push2 域名历史不可达",
+      "evidence": "push2.eastmoney.com 多次测试 RemoteDisconnected；但 stock_zt_pool_em 等具体接口当前实测可用",
+      "impact": "部分 *_em 接口依赖网络环境",
+      "workaround": "涨停池/资金流等已实测可用；板块/龙虎榜走同花顺/新浪路径"
+    },
+    {
+      "issue": "腾讯/新浪无真实量比与五档字段",
+      "evidence": "腾讯/新浪报价接口均无量比；无五档盘口",
+      "impact": "量比只能用今量/20日均量近似；封单无法从交互源取",
+      "workaround": "量比走TDX /volratio真实同时段(降级标注)；封单走TDX五档买一或东财涨停池"
+    }
+  ],
+  "unresolved": [
+    "真实量比依赖 TDX /volratio（盘中为幸存者拉取），全市场扫描时仅前60只启用，其余降级日K近似",
+    "盘中均线MA用实时价拼当日K估算，与收盘MA有微小误差（已标注 ma_breakdown_intraday）",
+    "事件/公告类数据源不可用，事件驱动战法未接入",
+    "财报披露期/北向资金无可用数据源",
+    "P50/P95 端到端延迟未做多轮打点（仅单次耗时）"
+  ]
+}

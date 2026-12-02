@@ -43,8 +43,15 @@ export function CapabilityMatrix() {
     <section className="panel">
       <header className="panel-head">
         <h2>数据源能力矩阵</h2>
-        <span className="muted">阶段 0 探测结果 · 标注每个字段的真实来源</span>
+        <span className="muted">数据源分轨后真实架构 · 标注每个字段的真实来源</span>
         <span className="spacer" />
+        {/* 阶段3：动态健康状态（后端状态机注入，非静态JSON） */}
+        {matrix.sourceHealth && Object.entries(matrix.sourceHealth).map(([id, s]) => (
+          <span key={id} className={`chip ${s.state === 'DOWN' ? 'warn' : s.state === 'HALF_OPEN' ? 'info' : 'ok'}`}
+            title={`${id} 当前状态 ${s.state} · 连续失败 ${s.consecutiveFailures}`}>
+            {s.label}
+          </span>
+        ))}
         <select className="input" style={{ height: 28 }} value={category} onChange={(e) => setCategory(e.target.value)}>
           <option value="">全部类别</option>
           {categories.map((c) => (
@@ -105,6 +112,14 @@ export function CapabilityMatrix() {
       </div>
 
       <div className="notes">
+        {matrix.meta?.trackLegend != null && (
+          <>
+            <div><strong>分轨规则</strong></div>
+            {Object.entries(matrix.meta.trackLegend as Record<string, string>).map(([k, v]) => (
+              <div key={k}>{String(v)}</div>
+            ))}
+          </>
+        )}
         <div>
           <strong>数据源</strong>
         </div>

@@ -42,6 +42,12 @@ export interface CapabilityMatrixData {
   }[];
   environmentFindings?: { issue: string; evidence: string; impact: string; workaround: string }[];
   unresolved?: string[];
+  /** 阶段3：数据源实时健康状态（后端从状态机注入，非静态JSON） */
+  sourceHealth?: Record<string, {
+    state: 'HEALTHY' | 'DOWN' | 'HALF_OPEN';
+    label: string;
+    consecutiveFailures: number;
+  }>;
 }
 
 /** 单股评估响应（/api/eval） */
