@@ -4,14 +4,19 @@ import type { Quote, QuoteResponse } from '@/domain/types';
 import { changeColor, formatChange, formatPct } from '@/lib/market-colors';
 import { DASH, fmtAmount, fmtNum } from '@/lib/format';
 import type { WatchItem } from '@/hooks/useWatchList';
+import { toFullCode } from '@/hooks/useWatchList';
 import { normalizeKey, searchStocks, highlightSegments, type StockHit } from '@/lib/stock-search';
 import { STOCK_ROWS, stockOf } from '@/lib/stock-index';
+import { marketApi } from '@/services/market';
+import { addedAtToDate, resolveAddedPrice, addedReturnPct, formatAddedReturn } from '@/lib/watch-added-price';
 
 interface Props {
   items: WatchItem[];
   resp: QuoteResponse | null;
   error: string | null;
-  onAdd: (code: string, name?: string) => { ok: boolean; reason?: string };
+  onAdd: (code: string, name?: string, addedPrice?: number | null) => { ok: boolean; reason?: string };
+  /** 静默补全历史 addedPrice 后批量写回本地存储 */
+  onBackfill?: (prices: Record<string, number>) => void;
   onRemove: (code: string) => void;
   onOpenKline: (fullCode: string, name: string, nav?: NavContext | null) => void;
   storageOk: boolean;
@@ -27,10 +32,12 @@ function tradeState(q: Quote): { label: string; cls: string } {
   return { label: '正常', cls: 'state-ok' };
 }
 
-export function WatchList({ items, resp, error, onAdd, onRemove, onOpenKline, storageOk }: Props) {
+export function WatchList({ items, resp, error, onAdd, onBackfill, onRemove, onOpenKline, storageOk }: Props) {
   const [input, setInput] = useState('');
   const [keyword, setKeyword] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
+  /** 补全任务防重：同一批缺失项只补一次，避免轮询刷新时重复拉日K */
+  const backfilledRef = useRef<Set<string>>(new Set());
   const [listOpen, setListOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [composing, setComposing] = useState(false);
@@ -43,6 +50,42 @@ export function WatchList({ items, resp, error, onAdd, onRemove, onOpenKline, st
     for (const q of resp?.rows ?? []) m.set(q.fullCode, q);
     return m;
   }, [resp]);
+
+  /**
+   * 【2026-12-02】历史自选股 addedPrice 静默补全：
+   * 组件加载后找出缺失项，按 addedAt 拉近100根日K匹配交易日收盘价，批量写回。
+   * 并发限制：每批最多 3 只（避免打爆 /api/kline）；只补一次（ref 去重）。
+   */
+  useEffect(() => {
+    if (!onBackfill) return;
+    const missing = items.filter(
+      (it) => !it.addedPrice && !backfilledRef.current.has(it.code) && addedAtToDate(it.addedAt) != null,
+    );
+    if (missing.length === 0) return;
+    missing.forEach((it) => backfilledRef.current.add(it.code)); // 先标记，防重复触发
+
+    let cancelled = false;
+    const run = async () => {
+      const found: Record<string, number> = {};
+      for (let i = 0; i < missing.length; i += 3) {
+        if (cancelled) return;
+        const chunk = missing.slice(i, i + 3);
+        const results = await Promise.all(chunk.map(async (it) => {
+          try {
+            const k = await marketApi.kline(it.fullCode, 'day', 'qfq', 100);
+            const r = resolveAddedPrice(k.rows ?? [], it.addedAt);
+            return r.price != null ? { code: it.code, price: r.price } : null;
+          } catch {
+            return null; // 拉取失败 → 保持缺失，显示「—」，下次会话可重试
+          }
+        }));
+        for (const r of results) if (r) found[r.code] = r.price;
+      }
+      if (!cancelled && Object.keys(found).length) onBackfill(found);
+    };
+    void run();
+    return () => { cancelled = true; };
+  }, [items, onBackfill]);
 
   const rows = useMemo(() => {
     const list = items
@@ -96,8 +139,15 @@ export function WatchList({ items, resp, error, onAdd, onRemove, onOpenKline, st
     return () => document.removeEventListener('mousedown', onDown);
   }, []);
 
+  /** 添加时取当前实时报价为加入基准价（无报价则留空交后台补全） */
+  const currentPrice = (code: string): number | null => {
+    const full = toFullCode(code);
+    const price = full ? byCode.get(full)?.price : null;
+    return price != null && Number.isFinite(price) && price > 0 ? price : null;
+  };
+
   const pick = (hit: StockHit) => {
-    const r = onAdd(hit.code, hit.name);
+    const r = onAdd(hit.code, hit.name, currentPrice(hit.code));
     if (r.ok) {
       setInput('');
       setNotice(null);
@@ -119,7 +169,7 @@ export function WatchList({ items, resp, error, onAdd, onRemove, onOpenKline, st
       setNotice('未找到匹配的股票');
       return;
     }
-    const r = onAdd(raw);
+    const r = onAdd(raw, undefined, currentPrice(raw));
     if (r.ok) {
       setInput('');
       setNotice(null);
@@ -238,6 +288,8 @@ export function WatchList({ items, resp, error, onAdd, onRemove, onOpenKline, st
             <thead>
               <tr>
                 <th>代码</th>
+                <th>加入日期</th>
+                <th className="num">加入后涨幅</th>
                 <th>名称</th>
                 <th className="num">现价</th>
                 <th className="num">涨跌幅</th>
@@ -256,6 +308,10 @@ export function WatchList({ items, resp, error, onAdd, onRemove, onOpenKline, st
                 return (
                   <tr key={item.code}>
                     <td className="mono muted">{item.code}</td>
+                    <td className="mono muted">{addedAtToDate(item.addedAt) ?? DASH}</td>
+                    <td className="num mono" style={{ color: changeColor(addedReturnPct(quote?.price, item.addedPrice)) }}>
+                      {formatAddedReturn(addedReturnPct(quote?.price, item.addedPrice)) ?? DASH}
+                    </td>
                     <td>{quote?.name ?? item.name ?? DASH}</td>
                     <td className="num mono" style={{ color }}>
                       {fmtNum(quote?.price ?? null)}

@@ -243,6 +243,7 @@ export default function App() {
             resp={watchQuotes.data}
             error={watchQuotes.error}
             onAdd={wl.add}
+            onBackfill={wl.setAddedPrices}
             onRemove={wl.remove}
             onOpenKline={(fullCode: string, name: string, nextNav?: NavContext | null) => openDetail(fullCode, name, nextNav)}
             storageOk={wl.storageOk}

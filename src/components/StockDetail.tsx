@@ -288,7 +288,8 @@ export function StockDetail({ fullCode, name, quote, resp, watchList, onToast, n
       watchList.remove(code);
       onToast('已移出自选 · 撤销', item ? () => watchList.restoreAt(item, watchIndex) : undefined);
     } else {
-      const r = watchList.add(code, liveQuote?.name ?? name);
+      // 【2026-12-02】加入自选时即时记录当前报价为基准价（无报价则留空交后台补全）
+      const r = watchList.add(code, liveQuote?.name ?? name, liveQuote?.price ?? null);
       if (!r.ok) { onToast(r.reason ?? '加入失败'); return; }
       onToast('已加入自选');
     }

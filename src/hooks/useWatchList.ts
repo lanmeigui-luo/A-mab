@@ -9,6 +9,8 @@ export interface WatchItem {
   fullCode: string;  // sh600519
   name?: string;     // 添加时的名称快照，行情返回后以行情为准
   addedAt: number;
+  /** 加入自选时的基准价（用于"加入后涨跌幅"）。新加入即时记录；老数据由 WatchList 静默补全 */
+  addedPrice?: number;
 }
 
 interface Persisted {
@@ -74,16 +76,27 @@ export function useWatchList() {
     return () => window.removeEventListener('storage', onStorage);
   }, []);
 
-  const add = useCallback((code: string, name?: string) => {
+  const add = useCallback((code: string, name?: string, addedPrice?: number | null) => {
     const full = toFullCode(code);
     if (!full) return { ok: false, reason: '代码需为 6 位数字' };
+    const price = typeof addedPrice === 'number' && Number.isFinite(addedPrice) && addedPrice > 0
+      ? addedPrice
+      : undefined;
     setItems((prev) =>
       prev.some((i) => i.code === code)
         ? prev
         // 【2026-11-23】新加入排最前（自选股页整体顺序随之改变）
-    : [{ code, fullCode: full, name, addedAt: Date.now() }, ...prev],
+        // 【2026-12-02】新加入即时记录当前报价为 addedPrice（有则写，无则留空由后台补全）
+    : [{ code, fullCode: full, name, addedAt: Date.now(), ...(price != null ? { addedPrice: price } : {}) }, ...prev],
     );
     return { ok: true };
+  }, []);
+
+  /** 静默补全历史自选股的加入基准价（批量写回，不触发重复补全） */
+  const setAddedPrices = useCallback((prices: Record<string, number>) => {
+    if (!Object.keys(prices).length) return;
+    setItems((prev) => prev.map((i) =>
+      (!i.addedPrice && prices[i.code] > 0) ? { ...i, addedPrice: prices[i.code] } : i));
   }, []);
 
   const remove = useCallback((code: string) => {
@@ -117,6 +130,8 @@ export function useWatchList() {
           fullCode: toFullCode(String(i.code)) ?? '',
           name: typeof i.name === 'string' ? i.name : undefined,
           addedAt: Number(i.addedAt) || Date.now(),
+          ...(typeof i.addedPrice === 'number' && Number.isFinite(i.addedPrice) && i.addedPrice > 0
+            ? { addedPrice: i.addedPrice } : {}),
         }))
         .filter((i) => i.fullCode);
       setItems(cleaned);
@@ -128,5 +143,5 @@ export function useWatchList() {
 
   const fullCodes = useMemo(() => items.map((i) => i.fullCode), [items]);
 
-  return { items, fullCodes, add, remove, restoreAt, clear, exportJson, importJson, storageOk };
+  return { items, fullCodes, add, setAddedPrices, remove, restoreAt, clear, exportJson, importJson, storageOk };
 }

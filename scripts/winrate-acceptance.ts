@@ -109,6 +109,9 @@ import {
   type MinuteBar,
   type FetchMinuteBars,
 } from '../src/lib/winrate-minute';
+import {
+  addedAtToDate, resolveAddedPrice, addedReturnPct, formatAddedReturn,
+} from '../src/lib/watch-added-price';
 
 // ───────── 断言工具 ─────────
 let passed = 0;
@@ -3398,6 +3401,73 @@ function runCapabilityMatrixAssertion() {
   }
 }
 
+// ───────── 自选股加入日期与加入后涨幅（2026-12-02） ─────────
+function runWatchAddedPriceAssertion() {
+  section('自选 W1：addedAt → 加入日期格式化');
+  {
+    const d = new Date(2026, 11, 2, 10, 30).getTime(); // 本地 2026-12-02
+    check(addedAtToDate(d) === '2026-12-02', `加入日期 YYYY-MM-DD（实际 ${addedAtToDate(d)}）`);
+    check(addedAtToDate(0) === null && addedAtToDate(NaN) === null, '非法时间戳 → null');
+  }
+
+  section('自选 W2：按 addedAt 从日K匹配基准价（精确/之后最近/找不到降级）');
+  {
+    const rows = [
+      k('2026-11-30', 10, 10, 10, 10),
+      k('2026-12-01', 11, 11, 11, 11),
+      k('2026-12-03', 13, 13, 13, 13),
+    ];
+    const dec1 = new Date(2026, 11, 1, 14, 0).getTime();
+    const exact = resolveAddedPrice(rows, dec1);
+    check(exact.basis === 'exact' && exact.price === 11 && exact.matchedDate === '2026-12-01',
+      `精确匹配加入日收盘 11（实际 ${JSON.stringify(exact)}）`);
+    // 周末加入 → 之后最近交易日
+    const dec2 = new Date(2026, 11, 2, 10, 0).getTime(); // 12-02 无K线
+    const next = resolveAddedPrice(rows, dec2);
+    check(next.basis === 'next' && next.price === 13 && next.matchedDate === '2026-12-03',
+      `之后最近交易日 12-03 收 13（实际 ${JSON.stringify(next)}）`);
+    // 加入日早于K线窗口 → 找不到，显示「—」
+    const early = new Date(2026, 0, 1).getTime();
+    const none = resolveAddedPrice(rows, early);
+    check(none.basis === 'none' && none.price === null, '早于K线窗口 → null（不猜价）');
+    check(resolveAddedPrice([], dec1).price === null, '空K线 → null');
+    // 前收非法（close<=0）的行跳过
+    const bad = [k('2026-12-01', 0, 0, 0, 0)];
+    check(resolveAddedPrice(bad, dec1).price === null, '收盘价非正不采纳');
+  }
+
+  section('自选 W3：加入后涨跌幅与符号文案');
+  {
+    check(addedReturnPct(11, 10) === 10, '涨10%');
+    check(addedReturnPct(9, 10) === -10, '跌10%');
+    check(addedReturnPct(null, 10) === null && addedReturnPct(11, null) === null, '缺价 → null');
+    check(addedReturnPct(11, 0) === null, '基准价0 → null');
+    check(formatAddedReturn(10) === '+10.00%' && formatAddedReturn(-2.5) === '-2.50%',
+      '带符号两位小数');
+    check(formatAddedReturn(null) === null, 'null → 显示「—」');
+  }
+
+  section('自选 W4：新加入即时记录 + 并发限制接线');
+  {
+    const hook = fs.readFileSync('src/hooks/useWatchList.ts', 'utf8');
+    check(hook.includes('addedPrice?: number'), 'WatchItem 含 addedPrice 字段');
+    check(hook.includes('addedPrice?: number | null') && hook.includes('...(price != null'),
+      'add 方法即时记录有效报价');
+    check(hook.includes('setAddedPrices'), '提供批量写回方法');
+    check(hook.includes('addedPrice: i.addedPrice'), '导入备份保留 addedPrice');
+    const wl = fs.readFileSync('src/components/WatchList.tsx', 'utf8');
+    check(wl.includes('missing.slice(i, i + 3)'), '补全并发限制：每批最多3只');
+    check(wl.includes('backfilledRef'), '补全任务防重（ref）');
+    check(wl.includes('resolveAddedPrice(k.rows'), '补调用纯函数匹配日K');
+    check(wl.includes('addedAtToDate(item.addedAt)'), '表格展示加入日期');
+    check(wl.includes('formatAddedReturn(addedReturnPct'), '表格展示加入后涨幅');
+    check(wl.includes('changeColor(addedReturnPct'), '红涨绿跌配色');
+    const sd = fs.readFileSync('src/components/StockDetail.tsx', 'utf8');
+    check(sd.includes('watchList.add(code, liveQuote?.name ?? name, liveQuote?.price ?? null)'),
+      '详情页点星时即时记录当前价');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -3669,7 +3739,7 @@ function runWatchButtonAssertion() {
     check(app.includes('watchList={wl}'), 'App 传入同一 useWatchList 实例');
     check(detail.includes('watchList.fullCodes.includes(fullCode)'), '状态从 fullCodes 派生');
     check(detail.includes('watchList.restoreAt(item, watchIndex)'), '撤销恢复原索引');
-    check(hook.includes('[{ code, fullCode: full, name, addedAt: Date.now() }, ...prev]'), '新加入排最前');
+    check(hook.includes('addedAt: Date.now()') && hook.includes('}, ...prev]'), '新加入排最前（含 addedPrice 展开）');
     check(hook.includes('prev.some((i) => i.code === code)'), '按 code 去重幂等');
     check(detail.includes("onToast('本地存储不可用，未保存')"), 'storageOk=false 不静默失败');
   }
@@ -3982,6 +4052,7 @@ async function main() {
   await runSourceHealthAssertion();
   runThreeRealismFixesAssertion();
   runCapabilityMatrixAssertion();
+  runWatchAddedPriceAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();
