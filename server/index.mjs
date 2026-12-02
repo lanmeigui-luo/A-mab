@@ -70,7 +70,7 @@ async function sidecar(path, timeoutMs = 30000) {
 const cache = new Map();
 
 const channelHealth = {
-  // 主数据源：通达信（pytdx 直连行情服务器，不依赖 WorkBuddy 会话）
+  // 主数据源：通达信（eltdx 直连行情服务器，不依赖 WorkBuddy 会话）
   tdx: { ok: 0, fail: 0, lastMs: null, lastError: null, lastOkAt: null },
   tencent: { ok: 0, fail: 0, lastMs: null, lastError: null, lastOkAt: null },
   sina: { ok: 0, fail: 0, lastMs: null, lastError: null, lastOkAt: null },
@@ -227,15 +227,19 @@ async function getQuotes(codes, track = TRACK.INTERACTIVE) {
   let primary = null; // { id, res }
 
   // 按轨道源顺序尝试主源
+  // 【2026-12-02 修复】源契约不统一：tdx.fetchQuotes 返回 {ok,rows}，
+  // 而 tencent/sina.fetchQuotes 只返回 {rows}（无 ok 字段）。成功判定必须兼容两者，
+  // 否则交互轨道的腾讯/新浪永远被跳过、错误落到 TDX（交互延迟降级失效）。
   for (const id of order) {
     try {
       const r = await fetchers[id](codes);
-      if (r?.ok && r.rows?.length) {
+      const succeeded = r?.ok === true || (Array.isArray(r?.rows) && r.rows.length > 0);
+      if (succeeded) {
         mark(id, true, r.elapsedMs);
         primary = { id, res: r };
         break;
       }
-      mark(id, false, null, r?.reason ?? `${id} 返回 ok=false`);
+      mark(id, false, null, r?.reason ?? `${id} 返回空数据`);
     } catch (e) {
       mark(id, false, null, e.message);
     }
@@ -390,9 +394,9 @@ const server = http.createServer(async (req, res) => {
         channels: channelHealth,
         tdxMcp: {
           available: !!tdxLive?.ok,
-          mode: 'pytdx 直连行情服务器',
+          mode: 'eltdx 直连行情服务器',
           reason: tdxLive?.ok ? null : (tdxLive?.reason ?? 'tdx 服务不可达'),
-          plan: '已脱离 WorkBuddy 会话限制：本机 tdx/server.py 用 pytdx 直连通达信行情服务器，常驻可用',
+          plan: '已脱离 WorkBuddy 会话限制：本机 tdx/server.py 用 eltdx 直连通达信行情服务器，常驻可用（2026-12-02 从失效的 pytdx 迁移）',
           // 真实连接指标
           sample: tdxLive?.sample ?? null,
           poolSize: tdxLive?.poolSize ?? null,
@@ -1076,7 +1080,7 @@ async function marketTurnover() {
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log('[radar-server] http://127.0.0.1:' + PORT);
-  console.log('[radar-server] 主数据源: 通达信（pytdx 直连，tdx/server.py:8789）');
+  console.log('[radar-server] 主数据源: 通达信（eltdx 直连，tdx/server.py:8789）');
   console.log('[radar-server] 补充源: 腾讯财经（名称/换手率/市值/PE）· 备用降级: 腾讯 → 新浪');
   // 收盘快照定时器（口径 A）：每日 15:05-15:10 触发，弥补浏览器未打开时的漏记录
   startScheduler(() => HOLIDAYS);

@@ -3067,6 +3067,10 @@ async function runSourceTrackAssertion() {
     check(idx.includes('`quote:${track}:`'), '缓存 key 含 track（交互/批量不互相污染）');
     check(idx.includes('klineTrack === TRACK.INTERACTIVE'), 'K线交互走腾讯优先');
     check(idx.includes('source: \'tdx\''), 'TDX 主源口径保留（批量零回归）');
+    // 源契约兼容：tdx 返回 {ok,rows}，tencent/sina 只返回 {rows}（无 ok）；
+    // 成功判定必须兼容两者，否则交互轨道的腾讯/新浪被跳过（实测 bug）。
+    check(idx.includes('r?.ok === true || (Array.isArray(r?.rows) && r.rows.length > 0)'),
+      '源成功判定兼容 ok 与 rows 两种契约（交互不被错误落到TDX）');
     const svc = fs.readFileSync('src/services/market.ts', 'utf8');
     check(svc.includes("track?: 'batch' | 'interactive'"), '前端 marketApi 支持 track 参数');
     const mon = fs.readFileSync('src/hooks/useIntradayMonitor.ts', 'utf8');
