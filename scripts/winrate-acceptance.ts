@@ -3079,6 +3079,67 @@ async function runSourceTrackAssertion() {
   }
 }
 
+// ───────── TDX 真实数据适配（2026-12-02：eltdx 替换 + 封单/量比/北交所） ─────────
+async function runTdxAdaptAssertion() {
+  section('TDX适配 T1：真实封单金额（TDX 五档买一优先）');
+  {
+    const importEsm = new Function('specifier', 'return import(specifier);') as (s: string) => Promise<any>;
+    const mod = await importEsm(pathToFileURL(path.resolve('server/strategies/index.mjs')).href);
+    const { computeSealPctFromBidAsk } = mod;
+    // 买一 10.00 元 × 1000 手 × 100 = 100 万元；流通市值 100 亿 = 1e10 元 → 封单占比 0.01%
+    const r = computeSealPctFromBidAsk({ bid1: 10, bidVol1: 1000 }, 100);
+    check(r.source === 'tdx_bid1' && Math.abs(r.pct - 0.01) < 1e-9,
+      `TDX 五档算封单占比 0.01%（实际 ${r.pct}/${r.source}）`);
+    check(computeSealPctFromBidAsk(null, 100).pct === null, '五档缺失 → null（不硬凑）');
+    check(computeSealPctFromBidAsk({ bid1: 10, bidVol1: 1000 }, null).pct === null,
+      '流通市值缺失 → null');
+    check(computeSealPctFromBidAsk({ bid1: 0, bidVol1: 0 }, 100).source === 'none',
+      '盘前五档全0 → none（不伪造封单）');
+  }
+
+  section('TDX适配 T2：真实同时段量比优先，缺失降级并标注');
+  {
+    const importEsm = new Function('specifier', 'return import(specifier);') as (s: string) => Promise<any>;
+    const mod = await importEsm(pathToFileURL(path.resolve('server/strategies/index.mjs')).href);
+    const { resolveVolumeRatio } = mod;
+    const real = resolveVolumeRatio({ intradayVolRatio: 2.6 }, { volRatio20: 1.2 });
+    check(real.value === 2.6 && real.degraded === false && real.basis.includes('真实同时段'),
+      '有真实同时段量比 → 采用、不降级');
+    const fb = resolveVolumeRatio({ intradayVolRatio: null }, { volRatio20: 1.2 });
+    check(fb.value === 1.2 && fb.degraded === true && fb.basis.includes('量比降级'),
+      '无真实量比 → 日K近似 + 标注量比降级');
+    const none = resolveVolumeRatio({}, {});
+    check(none.value === null && none.degraded === true, '两者都无 → null + 降级');
+  }
+
+  section('TDX适配 T3：北交所 920 号段解析（不再误判深市）');
+  {
+    const srv = fs.readFileSync('tdx/server.py', 'utf8');
+    check(srv.includes('"4", "8", "92"'), 'normalize_code 把 92 开头判为 bj');
+    check(srv.includes('"bj": 2'), 'market_of 映射 bj=2');
+    check(srv.includes('eltdx.TdxClient.from_hosts'), '底层用 eltdx 客户端');
+    check(!srv.includes('from pytdx.hq import'), 'pytdx 依赖已移除');
+    check(srv.includes('probe_hosts') && srv.includes('probe_workers'), '开启服务器自动探测');
+    check(srv.includes("'/volratio'") || srv.includes('"/volratio"'), '真实量比端点已暴露');
+    check(srv.includes("'/depth'") || srv.includes('"/depth"'), '真实五档端点已暴露');
+    const runTdx = fs.readFileSync('scripts/run-tdx.mjs', 'utf8');
+    check(runTdx.indexOf('envs') < runTdx.indexOf('versions'), 'venv(eltdx) 解释器优先于系统 Python');
+  }
+
+  section('TDX适配 T4：战法接线（封单/量比透传）');
+  {
+    const strat = fs.readFileSync('server/strategies/index.mjs', 'utf8');
+    check(strat.includes('computeSealPctFromBidAsk(snap.bidAsk, floatMv)'), '打板封单用 TDX 五档');
+    check(strat.includes("sealSource === 'tdx_bid1'"), '封单来源标注 TDX 真实买一');
+    check(strat.includes('resolveVolumeRatio(snap, ind)'), '量比用真实同时段解析');
+    check(strat.includes("vrBasis"), '量比口径写入条件说明（降级可见）');
+    const screen = fs.readFileSync('server/screen.mjs', 'utf8');
+    check(screen.includes('bidAskMap.get(snap.fullCode)'), 'snapForEngine 透传 TDX 五档');
+    check(screen.includes('volRatioMap.get(snap.fullCode)'), 'snapForEngine 透传真实量比');
+    check(screen.includes('tdx.fetchVolRatio(fc, nowMins, 5)'), '盘中为幸存者拉真实量比');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -3659,6 +3720,7 @@ async function main() {
   runExpiryExitAssertion();
   runIntradayExpiryWiringAssertion();
   await runSourceTrackAssertion();
+  await runTdxAdaptAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();

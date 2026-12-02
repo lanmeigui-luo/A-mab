@@ -554,6 +554,38 @@ export async function runScreen({
     errors.push('精确行情补充失败（不影响主流程）：' + e.message);
   }
 
+  // 【2026-12-02 TDX 真实五档】只对预筛后的幸存者拉 TDX 报价，取 bidAsk（买一封单等）。
+  // 腾讯不提供五档；TDX 提供。拿不到（盘前/降级）时 bidAskMap 为空，战法自动标 na，零误判。
+  const bidAskMap = new Map();
+  try {
+    const tdxRes = await tdx.fetchQuotes(poolCodes);
+    if (tdxRes?.ok) {
+      for (const row of tdxRes.rows ?? []) {
+        if (row?.fullCode && row?.bidAsk) bidAskMap.set(row.fullCode, row.bidAsk);
+      }
+    }
+  } catch (e) {
+    errors.push('TDX 五档补充失败（不影响主流程）：' + e.message);
+  }
+
+  // 【2026-12-02 TDX 真实量比】仅当盘中 + 明确要求超短线战法时，才为幸存者拉真实同时段量比。
+  // 一次 /volratio 请求由后端拉多日 1min K 线算，避免 Node 逐日拉取；拿不到留空→战法标"量比降级"。
+  const volRatioMap = new Map();
+  const wantUltraShort = !strategyIds || strategyIds.includes('ultra-short');
+  if (trading && wantUltraShort && poolCodes.length) {
+    const now = new Date();
+    const nowMins = now.getHours() * 60 + now.getMinutes();
+    // 成本保护：只对前 60 只幸存者拉（超短线本就是早盘活跃小盘，池子过大时优先活跃标的）
+    for (const fc of poolCodes.slice(0, 60)) {
+      try {
+        const vr = await tdx.fetchVolRatio(fc, nowMins, 5);
+        if (vr?.ok && vr.ratio != null) volRatioMap.set(fc, vr.ratio);
+      } catch {
+        /* 拿不到保持空，战法降级日K近似并标注 */
+      }
+    }
+  }
+
   // full 模式：新浪全市场通道缺换手率 / 流通市值，用上面已取的腾讯精确行情回填。
   // 只补「缺失」字段、不覆盖已有真值；预筛发生在补数之前，字段缺失时按 na 放行，
   // 绝不因补数而反过来枪毙候选。
@@ -684,6 +716,11 @@ export async function runScreen({
         ipoDate: ipoMap.get(snap.fullCode) ?? null,
         // 成交额（元）：超跌反弹的流动性排除条件需要
         amountYuan: closed ? null : snap.amountYuan,
+        // 【TDX 真实五档】打板战法用它算真实封单占比；盘前/降级时缺失→战法标 na
+        bidAsk: bidAskMap.get(snap.fullCode) ?? null,
+        // 【TDX 真实量比】当日分钟均量/过去5日同时段均量（盘中+超短线幸存者才有）；
+        // 盘前/未拉到 → null，战法自动降级日K近似并标注"量比降级"
+        intradayVolRatio: volRatioMap.get(snap.fullCode) ?? null,
       };
 
       const hits = evaluateStrategies(indX, snapForEngine, ctx, params);

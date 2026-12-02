@@ -444,6 +444,55 @@ export const STRATEGY_DEFS = [
 const S = Object.fromEntries(STRATEGY_DEFS.map((s) => [s.id, s]));
 
 /**
+ * 【2026-12-02 TDX 真实数据适配】封单金额占比（纯函数，可离线验收）。
+ *
+ * 理论：封单金额 > 流通市值 ×3%。旧实现只认涨停池 sealYuan（AkShare 口径），
+ * 拿不到就标 na。TDX 恢复后，五档买一量 × 买一价是**实盘真实封单金额**，
+ * 优先采用；涨停池作降级。两者都拿不到 → null（不硬凑、不用 0 冒充）。
+ *
+ * @param {Object|null} bidAsk TDX 五档 { bid1, bidVol1, ... }（vol 单位：手）
+ * @param {number|null} floatMvYi 流通市值（亿元）
+ * @returns {{pct:number|null, source:'tdx_bid1'|'none', reason:string}}
+ */
+export function computeSealPctFromBidAsk(bidAsk, floatMvYi) {
+  const bid1 = bidAsk?.bid1;
+  const bidVol1 = bidAsk?.bidVol1;
+  if (bid1 == null || bidVol1 == null || !(bid1 > 0) || !(bidVol1 > 0)) {
+    return { pct: null, source: 'none', reason: 'TDX 五档买一缺失（盘前无封单）' };
+  }
+  if (floatMvYi == null || !(floatMvYi > 0)) {
+    return { pct: null, source: 'none', reason: '流通市值缺失，无法换算封单占比' };
+  }
+  // 封单金额（元）= 买一价 × 买一量(手) × 100；流通市值（元）= floatMvYi × 1e8
+  const sealYuan = bid1 * bidVol1 * 100;
+  const pct = (sealYuan / (floatMvYi * 1e8)) * 100;
+  return { pct, source: 'tdx_bid1', reason: `TDX 买一封单 ${bidVol1} 手 @ ${bid1}` };
+}
+
+/**
+ * 【2026-12-02 TDX 真实数据适配】量比取值（纯函数，可离线验收）。
+ *
+ * 优先用 snap.intradayVolRatio（当前分钟均量 / 过去5日同时段均量，
+ * 由 TDX 分钟线采样计算并注入）；缺失则降级 ind.volRatio20（今量/20日均量），
+ * 并明确标注 degraded=true（UI/审计可见"量比降级"，不用近似冒充真实同时段量比）。
+ *
+ * @param {Object} snap 行情快照（可含 intradayVolRatio）
+ * @param {Object} ind computeIndicators 结果（含 volRatio20）
+ * @returns {{value:number|null, degraded:boolean, basis:string}}
+ */
+export function resolveVolumeRatio(snap, ind) {
+  const real = snap?.intradayVolRatio;
+  if (real != null && Number.isFinite(real) && real > 0) {
+    return { value: real, degraded: false, basis: `真实同时段量比 ${real.toFixed(2)}（TDX 分钟线）` };
+  }
+  const fallback = ind?.volRatio20;
+  if (fallback != null && Number.isFinite(fallback)) {
+    return { value: fallback, degraded: true, basis: `量比降级：今量/20日均量 ${fallback.toFixed(2)}（非同时段）` };
+  }
+  return { value: null, degraded: true, basis: '量比不可算' };
+}
+
+/**
  * 判定单只候选命中哪些战法
  * @param {Object} ind computeIndicators 结果
  * @param {Object} snap 行情快照（code / changePct / turnoverRate / floatMvYi / pe / limitUp）
@@ -488,7 +537,10 @@ export function evaluateStrategies(ind, snap, ctx = {}, overrides = null) {
   const pct = snap.changePct;
   const turn = snap.turnoverRate;
   const floatMv = snap.floatMvYi;
-  const vr = ind.volRatio20;
+  // 【2026-12-02 TDX 适配】量比：优先真实同时段量比，降级日K近似并标注
+  const vrInfo = resolveVolumeRatio(snap, ind);
+  const vr = vrInfo.value;
+  const vrBasis = vrInfo.basis;
   const vr5 = ind.volRatio5;
 
   /** 命中判定：可判定条件中通过数占比 */
@@ -564,11 +616,16 @@ export function evaluateStrategies(ind, snap, ctx = {}, overrides = null) {
     // 实体阳线占比 = |收-开| / (高-低)，排除长上影与一字板
     const range = ind.last.high - ind.last.low;
     const bodyRatio = range > 0 ? (Math.abs(ind.close - ind.last.open) / range) * 100 : null;
-    // 封单金额 > 流通市值 3%（封板资金来自涨停池，流通市值来自行情）
-    const sealAmtPct =
-      lpItem?.sealYuan != null && floatMv != null && floatMv > 0
-        ? (lpItem.sealYuan / (floatMv * 1e8)) * 100
-        : null;
+    // 封单金额 > 流通市值 3%
+    // 【2026-12-02 TDX 适配】优先用 TDX 五档买一量×买一价（真实封单），
+    // 拿不到再降级涨停池 sealYuan（AkShare 口径），两者都无则 null。
+    const tdxSeal = computeSealPctFromBidAsk(snap.bidAsk, floatMv);
+    const sealAmtPct = tdxSeal.pct != null
+      ? tdxSeal.pct
+      : (lpItem?.sealYuan != null && floatMv != null && floatMv > 0
+          ? (lpItem.sealYuan / (floatMv * 1e8)) * 100
+          : null);
+    const sealSource = tdxSeal.pct != null ? 'tdx_bid1' : (lpItem?.sealYuan != null ? 'limit_pool' : 'none');
     // 排除：科创板（688）、上市 <100 天次新（K 线根数不足）
     const isStar = /^688/.test(code);
     const isNew = ind.bars < 100;
@@ -594,7 +651,9 @@ export function evaluateStrategies(ind, snap, ctx = {}, overrides = null) {
         c('实体占比', bodyRatio != null && bodyRatio >= p.bodyRatioMin, naNum(bodyRatio),
           bodyRatio != null ? `实体占振幅 ${bodyRatio.toFixed(0)}%（要求 >${p.bodyRatioMin}%）` : '不可算'),
         c('封单充足', sealAmtPct != null && sealAmtPct >= p.sealAmtPctOfFloat, naNum(sealAmtPct),
-          sealAmtPct != null ? `封单占流通市值 ${sealAmtPct.toFixed(2)}%（要求 >${p.sealAmtPctOfFloat}%）` : '封板资金缺失'),
+          sealAmtPct != null
+            ? `封单占流通市值 ${sealAmtPct.toFixed(2)}%（要求 >${p.sealAmtPctOfFloat}%）· 来源 ${sealSource === 'tdx_bid1' ? 'TDX 真实买一封单' : '涨停池'}`
+            : '封板资金缺失（TDX 五档与涨停池均无）'),
         c('换手合理', turn != null && turn >= p.turnoverMin && turn <= p.turnoverMax, naNum(turn),
           turn != null ? `换手 ${turn.toFixed(2)}%（要求 ${p.turnoverMin}-${p.turnoverMax}%）` : '休市无换手数据'),
         c('流通市值区间', floatMv != null && floatMv >= p.floatMvMinYi && floatMv <= p.floatMvMaxYi, naNum(floatMv),
@@ -808,7 +867,7 @@ export function evaluateStrategies(ind, snap, ctx = {}, overrides = null) {
     push('ultra-short', {
       gates: [
         c('量比达标', vr != null && vr >= p.volRatioMin, naNum(vr),
-          vr != null ? `量/20日均量 ${vr.toFixed(2)}（腾讯无量比字段，此为替代口径，要求 ≥${p.volRatioMin}）` : '不可算'),
+          vr != null ? `${vrBasis}（要求 ≥${p.volRatioMin}）` : '不可算'),
         c('换手活跃', turn != null && turn >= p.turnoverMin && turn <= p.turnoverMax, naNum(turn),
           turn != null ? `换手 ${turn.toFixed(2)}%（要求 ${p.turnoverMin}-${p.turnoverMax}%）` : '休市无换手数据'),
         c('当日上涨', pct != null && pct > 0, naNum(pct), pct != null ? `${pct.toFixed(2)}%` : '缺失'),

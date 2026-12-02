@@ -3,7 +3,7 @@
  *
  * 与 tdx MCP 的根本区别：
  *   WorkBuddy 的「通达信 MCP」工具只在会话内有效，常驻 Node 服务拿不到。
- *   这里走本机 tdx/server.py（pytdx 直连通达信行情服务器），
+ *   这里走本机 tdx/server.py（2026-12-02 起底层为 eltdx；旧 pytdx 行情接口实测失效已替换），
  *   不依赖会话、不依赖 OAuth，因此可以作为真正的主数据源常驻运行。
  *
  * 能力边界（实测，不夸大）：
@@ -49,6 +49,26 @@ export function channelStats() {
   return { ...stats };
 }
 
+/**
+ * 【2026-12-02 真实量比】当前分钟均量 / 过去5日同时段均量。
+ * 由 tdx/server.py 一次拉多日 1min K 线计算，避免 Node 侧逐日拉取。
+ * @returns {{ok:boolean, ratio:number|null, reason:string|null}}
+ */
+export async function fetchVolRatio(fullCode, nowMinutes = null, compareDays = 5) {
+  const qs = new URLSearchParams({ code: fullCode, compare_days: String(compareDays) });
+  if (nowMinutes != null) qs.set('now_minutes', String(nowMinutes));
+  const j = await getJson('/volratio?' + qs.toString(), 15000);
+  if (j?.ok) noteOk(j.elapsedMs ?? null);
+  else noteFail(j?.reason ?? 'volratio 失败');
+  return {
+    ok: !!j?.ok,
+    ratio: j?.ratio ?? null,
+    reason: j?.reason ?? null,
+    bars: j?.bars ?? 0,
+    elapsedMs: j?.elapsedMs ?? null,
+  };
+}
+
 export async function health() {
   const j = await getJson('/health', 6000);
   if (j?.ok) noteOk(j.elapsedMs ?? null);
@@ -75,7 +95,7 @@ export async function fetchQuotes(fullCodes, chunkSize = 60) {
     ok: out.length > 0,
     rows: out,
     elapsedMs: lastMeta?.elapsedMs ?? null,
-    server: lastMeta?.server ?? '通达信行情服务器（pytdx 直连）',
+    server: lastMeta?.server ?? '通达信行情服务器（eltdx 直连）',
     sourceLabel: '通达信（直连）',
     requested: fullCodes.length,
     count: out.length,
