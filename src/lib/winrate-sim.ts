@@ -216,6 +216,36 @@ function sealedLimitUpAt(
   return dayK.close === dayK.high && changeRate >= getLimitPct(code, isST) - LIMIT_TOLERANCE;
 }
 
+/**
+ * 【2026-12-02 修复1】周期到期涨停豁免白名单。
+ * 实盘常识：到期日收盘封死涨停时卖不掉，且强势股次日大概率继续冲高，
+ * 机械按「到期」平仓既错杀也不符合成交可能。白名单战法在封板日顺延至开板日。
+ * 隔夜持股法已有自己的 ④¾ 一字板豁免，不在此重复。
+ */
+export const EXPIRY_LIMIT_UP_EXEMPT_STRATEGIES: ReadonlySet<string> = new Set([
+  'first-board', 'board-advance', 'dragon', 'trend-break', 'ma-bull', 'ultra-short',
+]);
+
+/**
+ * 是否应对「周期到期」豁免顺延（纯函数，可离线验收）。
+ * 判据复用 sealedLimitUpAt（close=high 且涨幅达限制）；战法不在白名单或数据不足 → 不顺延。
+ */
+export function shouldDeferExpiryOnLimitUp(
+  strategyId: string | null | undefined,
+  dayK: KlineRow,
+  prevK: KlineRow | undefined,
+  code: string,
+  isST: boolean,
+): { defer: boolean; reason: string } {
+  if (!strategyId || !EXPIRY_LIMIT_UP_EXEMPT_STRATEGIES.has(strategyId)) {
+    return { defer: false, reason: '战法不在涨停豁免白名单' };
+  }
+  if (!sealedLimitUpAt(dayK, prevK, code, isST)) {
+    return { defer: false, reason: '到期日未收盘封死涨停' };
+  }
+  return { defer: true, reason: '到期日收盘封死涨停，顺延至开板日卖出' };
+}
+
 /** 今日理论涨停价（用于「断板」的日K近似判定）。无前收则返回 null，不硬凑。 */
 function limitUpPriceAt(
   prevK: KlineRow | undefined,
@@ -995,6 +1025,13 @@ export function simulateTrade(
     //    ④½收盘确认动态规则 → ④¾时点清仓 → ⑤周期到期。到期的最后一天，9:30 开盘后
     //    前面 ①②③④ 先判，都没触发才在 ⑤ 按当日收盘价了结，绝不在开盘瞬间按 open 强平。
     if (holdMax != null && daysHeld >= holdMax) {
+      // 【2026-12-02 修复1】到期日收盘封死涨停 → 不按"时间到期"平仓，顺延至开板日。
+      // 只屏蔽"到期"这一个理由；盘中止盈止损/动态规则在 ①②③④½ 已先判过，不受影响。
+      const defer = shouldDeferExpiryOnLimitUp(record.strategyId, day, dailyK[i - 1], code, isST);
+      if (defer.defer) {
+        if (!anomalies.includes('hold_expired_suspended')) anomalies.push('hold_expired_suspended');
+        continue; // 当天不平仓，下一交易日再判（开板日才卖）
+      }
       sellDayIdx = i;
       sellPrice = day.close;
       sellReason = 'hold_expired';

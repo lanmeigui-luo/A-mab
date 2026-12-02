@@ -103,6 +103,7 @@ export type SellReason =
   | 'rebound_fade' // 反弹衰竭：收盘价 < MA3
   | 'weak_close' // 次日走弱：收盘价 < 买入价
   | 'volume_price_divergence' // 量价背离：收阴且放量，或收盘跌破 MA5
+  | 'ma_breakdown_intraday' // 盘中1min跌破关键均线（用实时价拼当日K估算MA，按触发分钟close成交）
   | 'overnight_exit'; // 隔夜战法次日强制清仓（日K近似：无法判 10:00 时点，按收盘价离场）
 
 /**
@@ -132,6 +133,8 @@ export type WinRateAnomaly =
   | 't_plus_1_violation' // 同日买卖，违反 T+1（已排除分母）
   | 'entry_time_window_exceeded' // 盘中条件达成，但触发时刻超出该战法允许的买入时间窗口（不买，留痕复盘）
   | 'expiry_approx_price' // 时点清仓（如隔夜10:00）无分钟线，成交价用日K近似（(open+high)/2），非真实时点价
+  | 'hold_expired_suspended' // 周期到期日收盘封死涨停 → 顺延至开板日卖（实盘封板卖不掉/强势股不错杀）
+  | 'ma_breakdown_intraday' // 盘中1min实时价拼当日K算MA，跌破关键均线即时离场（MA为估算值，与收盘MA有微小误差）
   | 'missing_plan_anomaly'; // 已买入但买卖计划残缺（买入区间/止损缺失） // 14:55 选中但 14:57 复核未成交（价格超出买入区间/停牌）
 
 /** 异常标注中文文案（唯一出处；逻辑层只用 key） */
@@ -156,6 +159,8 @@ export const ANOMALY_LABELS: Record<WinRateAnomaly, string> = {
   t_plus_1_violation: 'T+1 违规（同日买卖，已排除分母）',
   entry_time_window_exceeded: '触发超时，超出允许买入时间（本笔未买入）',
   expiry_approx_price: '时点清仓无分钟线，卖价为日K近似（非真实时点价）',
+  hold_expired_suspended: '到期日封板涨停，卖出顺延至开板日',
+  ma_breakdown_intraday: '盘中跌破均线（盘中均线为实时估算，与收盘MA有微小误差）',
   missing_plan_anomaly: '计划残缺（缺买入区间/止损，已排除分母）',
   high_open_over_target1: '高开越过目标一(未成交)',
 };
@@ -183,6 +188,7 @@ export const SELL_REASON_LABELS: Record<SellReason, string> = {
   rebound_fade: '反弹衰竭(收盘破MA3)',
   weak_close: '走弱离场(收盘低于买入价)',
   volume_price_divergence: '量价背离离场',
+  ma_breakdown_intraday: '盘中破均线（实时估算）',
   overnight_exit: '隔夜清仓（日K近似）',
 };
 

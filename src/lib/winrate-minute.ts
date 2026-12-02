@@ -129,6 +129,16 @@ export interface EntryPlan {
   stop?: number | null;
   /** 当日涨停价（instant 一字板判定用）；缺失按「不拦截」，由日K兜底处理 */
   limitUpPrice?: number | null;
+  /**
+   * 【2026-12-02 修复3】超短线弱转强许可（仅 intraday_limit + 超短线战法）。
+   * 低开跌破 buyLow 后，若 09:30-10:00 内强力拉升突破 buyHigh，允许买入。
+   * 老记录无此字段 → 不启用，零回归。
+   */
+  weakToStrong?: {
+    enabled: boolean;
+    /** 超短线早盘窗口结束时刻（默认 '10:00'） */
+    endWindow: string;
+  } | null;
 }
 
 /** 盘中买入判定结果 */
@@ -229,6 +239,34 @@ export function evaluateIntradayEntry(
       barDate: b.date,
     };
   }
+
+  // 【2026-12-02 修复3】超短线弱转强：低开跌破 buyLow 后全天不进区间，
+  // 若在 weakToStrong 窗口内（09:30-10:00）强力拉升突破 buyHigh → 允许买入。
+  // 触发线 = 突破 buyHigh（严格口径，不用昨收）；成交价 clamp 到 buyHigh（不追高超上限）。
+  // 老记录无 weakToStrong → 不启用（零回归）；日K兜底的 low_open_unfilled 不受影响（仍硬拦截）。
+  if (plan.weakToStrong?.enabled && plan.buyHigh != null && bars.length > 0) {
+    const firstOpen = bars[0].open;
+    const lowOpened = plan.buyLow != null && firstOpen < plan.buyLow;
+    if (lowOpened) {
+      // 复用与正常买入同一套窗口判定口径（09:30 → 战法窗口结束时刻）
+      const weakWindow: EntryTimeWindow = {
+        start: '09:30', end: plan.weakToStrong.endWindow || '10:00',
+        mode: 'intraday', note: '超短线弱转强窗口',
+      };
+      for (const b of bars) {
+        if (!isWithinEntryTimeWindow(weakWindow, b.date)) continue;
+        const high = Math.max(b.open, b.close, b.high);
+        if (high > plan.buyHigh) {
+          return {
+            kind: 'bought',
+            buyPrice: plan.buyHigh, // 突破 buyHigh 后按上限成交，不追高
+            barDate: b.date,
+          };
+        }
+      }
+    }
+  }
+
   if (exceededBarDate) return { kind: 'window_exceeded', barDate: exceededBarDate };
   return { kind: 'skip' };
 }

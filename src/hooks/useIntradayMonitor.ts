@@ -44,6 +44,8 @@ import {
   evaluateIntradayTrigger,
   buildIntradayClosePatch,
   evaluateOvernightExitAt10,
+  evaluateIntradayMaBreakdown,
+  INTRADAY_MA_BREAKDOWN_WHITELIST,
 } from '../lib/intraday-trigger';
 import { intradayCleanupFields } from '../lib/intraday-cleanup';
 import { isPlanTradable, isSameDayClose } from '../lib/trade-plan-validity';
@@ -71,6 +73,27 @@ const NORMAL_LIMIT = 60;
 const GAP_FILL_LIMIT = 240;
 /** /api/quote 单次上限（server/index.mjs slice(0, 200)） */
 const QUOTE_BATCH = 200;
+
+/**
+ * 【2026-12-02 修复2】盘中破均线用日K缓存：同一票当日只拉一次。
+ * 结构：fullCode → { date, rows }。日期变化自动失效（跨日不复用）。
+ */
+const dailyKCache = new Map<string, { date: string; rows: any[] }>();
+/** 动态破位判定需要的日K根数（含MA20历史） */
+const MA_DAILY_BARS = 60;
+
+async function getDailyKForMa(fullCode: string, today: string): Promise<any[]> {
+  const cached = dailyKCache.get(fullCode);
+  if (cached && cached.date === today) return cached.rows;
+  try {
+    const res = await marketApi.kline(fullCode, 'day', 'qfq', MA_DAILY_BARS);
+    const rows = (res?.rows ?? []) as any[];
+    dailyKCache.set(fullCode, { date: today, rows });
+    return rows;
+  } catch {
+    return []; // 拉取失败 → 跳过动态判定（缺失不误杀），由固定止损止盈+日K兜底处理
+  }
+}
 
 /** 本地日期 YYYY-MM-DD（避免 UTC 偏移吞日期） */
 function localDate(d = new Date()): string {
@@ -239,7 +262,7 @@ function coarseFilter(groups: Map<string, CodeGroup>, quotes: Map<string, Quote>
  * 游标（lastCursor）只用于卖出端避免重复判定；买入端用【全部当日 bars】覆盖缺口回填
  * （买入一旦成功即退出待买入集合，天然幂等）。
  */
-function processCode(
+async function processCode(
   code: string,
   group: CodeGroup,
   bars: MinuteBar[],
@@ -249,7 +272,7 @@ function processCode(
   updateTrade: (id: string, patch: WinRateTradePatch) => { ok: boolean; reason?: string },
   quotes: Map<string, Quote>,
   handledBuyIds: Set<string>,
-): void {
+): Promise<void> {
   if (!bars.length) return;
   const cursor = lastCursor.get(code);
   // 【T+1 事故修复】买入/卖出都必须只处理【当日】bar。
@@ -277,7 +300,22 @@ function processCode(
       continue;
     }
 
-    // ② 【2026-12-01 时点清仓】隔夜持股法：10:00 到点、止损止盈均未触发 → 按 10:00 窗口真实价平仓。
+    // ② 【2026-12-02 修复2】动态破位：趋势/均线类持仓，若盘中分钟线跌破关键均线（实时估算）立即卖。
+    //    只对白名单战法拉日K（缓存当日，成本可控）；日K拉不到→跳过，不误杀。
+    if (r.strategyId && INTRADAY_MA_BREAKDOWN_WHITELIST[r.strategyId]) {
+      const daily = await getDailyKForMa(code, today);
+      if (daily.length && dayBars.length) {
+        const maTrigger = evaluateIntradayMaBreakdown(daily, dayBars, r.strategyId, today);
+        if (maTrigger && !isSameDayClose(r.trade.buyDate, maTrigger.barDate.slice(0, 10)) &&
+            maTrigger.barDate.slice(0, 10) === today) {
+          const patch = buildIntradayClosePatch(r, maTrigger);
+          if (patch) updateTrade(r.id, patch);
+          continue;
+        }
+      }
+    }
+
+    // ③ 【2026-12-01 时点清仓】隔夜持股法：10:00 到点、止损止盈均未触发 → 按 10:00 窗口真实价平仓。
     //    用 dayBars（当日全量）找 10:00 窗口最后一根 bar；平仓后记录 closed 自动移出 sell 组，天然幂等。
     if (r.strategyId === 'overnight-hold' || isOvernightWindowRecord(r)) {
       const exit = evaluateOvernightExitAt10(dayBars, now, today);
@@ -326,6 +364,10 @@ function processCode(
         // 【死规矩】止损必须一并传入，缺失时 evaluateIntradayEntry 直接判 invalid
         stop: np.stop,
         limitUpPrice: q?.limitUpPrice ?? null,
+        // 【2026-12-02 修复3】仅超短线启用弱转强（低开后09:30-10:00突破buyHigh买入）
+        weakToStrong: r.strategyId === 'ultra-short'
+          ? { enabled: true, endWindow: '10:00' }
+          : null,
       };
       // 买入时间窗口：优先记录时快照，老记录按 strategyId 反查配置；均无则不限制（零回归）
       const entryWindow = r.entryTimeWindow ?? getEntryTimeWindow(r.strategyId);
@@ -452,7 +494,7 @@ export function useIntradayMonitor(): void {
         if (!alive) return;
         if (!fetchCodes.has(code)) continue;
         const bars = await fetchMinuteBars(code, 1, limit).catch(() => [] as MinuteBar[]);
-        processCode(code, group, bars, today, now, cursorRef.current, updateTrade, quotes, handledBuyIds);
+        await processCode(code, group, bars, today, now, cursorRef.current, updateTrade, quotes, handledBuyIds);
       }
 
       // 3) 14:50 闸门：当天仍未触发买入的待买入记录 → 打软标记（status 保持 open），

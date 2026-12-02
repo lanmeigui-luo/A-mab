@@ -13,8 +13,12 @@
 import {
   simulateTrade, locateBuyDayIndex, canSettleRecord, hasCloseReviewConclusion,
   getExpiryExitRule, resolveExpiryExitPrice, minuteBarsToExpiryRows,
+  shouldDeferExpiryOnLimitUp, EXPIRY_LIMIT_UP_EXEMPT_STRATEGIES,
 } from '../src/lib/winrate-sim';
-import { evaluateOvernightExitAt10, buildIntradayClosePatch } from '../src/lib/intraday-trigger';
+import {
+  evaluateOvernightExitAt10, buildIntradayClosePatch,
+  evaluateIntradayMaBreakdown, INTRADAY_MA_BREAKDOWN_WHITELIST,
+} from '../src/lib/intraday-trigger';
 import { computeWinRateStats } from '../src/lib/winrate-stats';
 import {
   tradeTriggerPrice,
@@ -3218,6 +3222,130 @@ async function runSourceHealthAssertion() {
   }
 }
 
+// ───────── 三处实盘常识修复（2026-12-02） ─────────
+function runThreeRealismFixesAssertion() {
+  const mb = (date: string, open: number, high: number, low: number, close: number, volume = 100): MinuteBar =>
+    ({ date, open, high, low, close, volume });
+
+  section('实盘修复 R1：周期到期日封板涨停豁免顺延');
+  {
+    // 前收10，当日 11=涨停(10%)，close=high=11 → 封板
+    const limitDay = k('2026-01-02', 10.2, 11, 10.2, 11);
+    const prev = k('2026-01-01', 10, 10, 10, 10);
+    check(EXPIRY_LIMIT_UP_EXEMPT_STRATEGIES.has('trend-break'), '趋势突破在豁免白名单');
+    check(EXPIRY_LIMIT_UP_EXEMPT_STRATEGIES.has('ultra-short'), '超短线在豁免白名单');
+    check(!EXPIRY_LIMIT_UP_EXEMPT_STRATEGIES.has('overnight-hold'), '隔夜持股不在白名单（已有独立豁免）');
+    const d1 = shouldDeferExpiryOnLimitUp('trend-break', limitDay, prev, '600000', false);
+    check(d1.defer === true && d1.reason.includes('涨停'), `封板到期日豁免（实际 ${JSON.stringify(d1)}）`);
+    const d2 = shouldDeferExpiryOnLimitUp('pullback-buy', limitDay, prev, '600000', false);
+    check(d2.defer === false, '白名单外战法不豁免');
+    const notLimit = k('2026-01-02', 10.2, 10.5, 10.1, 10.4);
+    check(shouldDeferExpiryOnLimitUp('trend-break', notLimit, prev, '600000', false).defer === false,
+      '收盘未达涨停不豁免');
+    check(shouldDeferExpiryOnLimitUp('trend-break', limitDay, undefined, '600000', false).defer === false,
+      '前K缺失（无前收）不豁免（缺失不拦截）');
+    const oneWord = k('2026-01-02', 11, 11, 11, 11);
+    check(shouldDeferExpiryOnLimitUp('ma-bull', oneWord, prev, '600000', false).defer === true,
+      '一字涨停同样豁免');
+  }
+
+  section('实盘修复 R1b：端到端——到期封板顺延，开板日才平仓');
+  {
+    const r = makeRec({ date: '2026-01-01', strategyId: 'trend-break', strategyName: '趋势突破',
+      buyLow: 10, buyHigh: 10.5, stop: 9, target1: 12, target2: 13, holdMax: 1 });
+    r.buyTiming = 't_next_open';
+    // 买入日 T = 01-02（开盘10.2在区间内）；T+1=01-03 封板11（涨停），T+2=01-04 开板收10.6
+    const daily = [...HIST,
+      k('2026-01-02', 10.2, 10.4, 9.9, 10.0),   // 买入日收10.0（作为次日涨停的前收）
+      k('2026-01-03', 10.5, 11, 10.5, 11),      // 封板：11/10.0 = +10%
+      k('2026-01-04', 11, 11.2, 10.4, 10.6),    // 开板
+    ];
+    const { trade } = simulateTrade(r, daily);
+    check(trade.sellDate === '2026-01-04', `到期封板顺延到开板日卖（实际 ${trade.sellDate}）`);
+    check(trade.anomalies.includes('hold_expired_suspended'), '标注 hold_expired_suspended');
+    check(trade.sellReason === 'hold_expired', '开板日仍以周期到期原因卖出');
+  }
+
+  section('实盘修复 R2：盘中动态破位（实时价拼当日K估算MA）');
+  {
+    check(INTRADAY_MA_BREAKDOWN_WHITELIST['trend-break']?.includes(20), '趋势突破盯 MA20');
+    check(INTRADAY_MA_BREAKDOWN_WHITELIST['ma-bull']?.includes(5), '均线多头盯 MA5');
+    // 30 根历史日K，收盘稳定在 10；拼入当日实时价 8 → MA20 仍约9.9，当日 bar 8 破线
+    const hist: KlineRow[] = Array.from({ length: 30 }, (_, i) =>
+      k(`2025-12-${String(i + 1).padStart(2, '0')}`, 10, 10, 10, 10));
+    const bars = [
+      mb('2026-01-02 09:31:00', 10, 10, 10, 10),
+      mb('2026-01-02 09:32:00', 8.5, 8.5, 8.4, 8.4), // 破 MA20（约9.93）
+    ];
+    const t = evaluateIntradayMaBreakdown(hist, bars, 'trend-break', '2026-01-02');
+    check(t != null && t.reason === 'ma_breakdown_intraday', '跌破 MA20 触发 ma_breakdown_intraday');
+    check(t != null && t.sellPrice === 8.4, `卖价取触发分钟 close 8.4（实际 ${t?.sellPrice}）`);
+    check(evaluateIntradayMaBreakdown(hist, bars, 'pullback-buy', '2026-01-02') === null,
+      '白名单外战法（低吸回踩）不触发');
+    check(evaluateIntradayMaBreakdown([], bars, 'trend-break', '2026-01-02') === null,
+      '历史日K不足算不出MA → 跳过不误杀');
+    const noBreak = [mb('2026-01-02 09:31:00', 10, 10.1, 9.9, 10.2)];
+    check(evaluateIntradayMaBreakdown(hist, noBreak, 'trend-break', '2026-01-02') === null,
+      '未破线不触发');
+  }
+
+  section('实盘修复 R2b：盘中破位平仓补丁带估算标注');
+  {
+    const r = makeRec({ date: '2026-01-01', strategyId: 'trend-break', strategyName: '趋势突破',
+      buyLow: 10, buyHigh: 10.5, stop: 9, target1: 12, target2: 13 });
+    r.buyTiming = 't_next_open';
+    r.trade.buyDate = '2026-01-01';
+    r.trade.buyPrice = 10;
+    const patch = buildIntradayClosePatch(r, {
+      reason: 'ma_breakdown_intraday', sellPrice: 8.4, barDate: '2026-01-02 09:32:00',
+    });
+    check(patch != null && patch.sellReason === 'ma_breakdown_intraday' && patch.sellPrice === 8.4,
+      '补丁落盘中破位原因与触发价');
+    check((patch?.anomalies || []).includes('ma_breakdown_intraday'), '标注盘中MA为实时估算');
+  }
+
+  section('实盘修复 R3：超短线弱转强（低开后突破 buyHigh 买入）');
+  {
+    const plan = { buyLow: 10.1, buyHigh: 10.3, stop: 9.5,
+      weakToStrong: { enabled: true, endWindow: '10:00' } };
+    const lowOpenThenSurge = [
+      mb('2026-01-02 09:30:00', 9.8, 9.9, 9.7, 9.85),    // 低开破 buyLow
+      // 整根 bar 都在 buyHigh(10.3) 之上 → 正常区间判定不命中，只能靠弱转强路径
+      mb('2026-01-02 09:45:00', 10.4, 10.6, 10.4, 10.5),
+    ];
+    const d1 = evaluateIntradayEntry(lowOpenThenSurge, plan, 'intraday_limit',
+      { start: '09:30', end: '10:00', mode: 'intraday', note: '超短' });
+    check(d1.kind === 'bought' && d1.buyPrice === 10.3,
+      `低开后突破buyHigh→买入且按上限10.3成交（实际 ${JSON.stringify(d1)}）`);
+    const lateSurge = [
+      mb('2026-01-02 09:30:00', 9.8, 9.9, 9.7, 9.85),
+      mb('2026-01-02 10:30:00', 10.4, 10.6, 10.4, 10.5), // 超10:00 且整根在 buyHigh 之上
+    ];
+    check(evaluateIntradayEntry(lateSurge, plan, 'intraday_limit',
+      { start: '09:30', end: '10:00', mode: 'intraday', note: '超短' }).kind === 'skip',
+      '超过10:00的突破不触发（窗口外）');
+    check(evaluateIntradayEntry(lowOpenThenSurge, { ...plan, weakToStrong: null }, 'intraday_limit', null).kind === 'skip',
+      '老记录无 weakToStrong → 不启用（零回归）');
+    const other = { buyLow: 10.1, buyHigh: 10.3, stop: 9.5,
+      weakToStrong: { enabled: true, endWindow: '10:00' } };
+    check(evaluateIntradayEntry(lowOpenThenSurge, other, 'instant', null).kind === 'unfilled',
+      'instant（打板）不受弱转强影响');
+  }
+
+  section('实盘修复 R3b：日K兜底 low_open_unfilled 保留（接线静态断言）');
+  {
+    const sim = fs.readFileSync('src/lib/winrate-sim.ts', 'utf8');
+    check(sim.includes("anomalies = ['low_open_unfilled']"), '日K兜底仍硬拦截低开未成交');
+    check(sim.includes('excludedFromStats = true'), '低开未成交仍排除分母');
+    const min = fs.readFileSync('src/lib/winrate-minute.ts', 'utf8');
+    check(min.includes('weakToStrong?.enabled'), '盘中弱转强仅在显式启用时生效');
+    const mon = fs.readFileSync('src/hooks/useIntradayMonitor.ts', 'utf8');
+    check(mon.includes("r.strategyId === 'ultra-short'"), '弱转强仅对超短线启用');
+    check(mon.includes('getDailyKForMa') && mon.includes('dailyKCache'), '盘中破位日K按code缓存');
+    check(mon.includes('await processCode'), 'processCode 异步等待日K拉取');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -3800,6 +3928,7 @@ async function main() {
   await runSourceTrackAssertion();
   await runTdxAdaptAssertion();
   await runSourceHealthAssertion();
+  runThreeRealismFixesAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();

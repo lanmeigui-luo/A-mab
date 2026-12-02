@@ -14,10 +14,12 @@
  */
 
 import type { WinRateRecord, SellReason } from '../domain/winrate';
+import type { KlineRow } from '../domain/types';
 import type { WinRateTradePatch } from '../hooks/useWinRateStore';
 import { disambiguateIntraday, tradingDaysBetween, type MinuteBar } from './winrate-minute';
 import { isSameDayClose } from './trade-plan-validity';
 import { intradayCleanupFields } from './intraday-cleanup';
+import { calcMA } from './indicators';
 
 /** 一笔记录的买卖计划（止损 / 目标一 / 目标二） */
 export interface IntradayPlan {
@@ -99,6 +101,70 @@ export function evaluateOvernightExitAt10(
 }
 
 /**
+ * 【2026-12-02 修复2】盘中动态破位白名单：战法 → 关键均线周期。
+ * 只做趋势突破(MA20) / 均线多头(MA5,MA10)；低吸回踩等下一轮再加。
+ * 隔夜持股/打板类不在白名单（它们的离场语义不同，避免误伤）。
+ */
+export const INTRADAY_MA_BREAKDOWN_WHITELIST: Readonly<Record<string, readonly number[]>> = Object.freeze({
+  'trend-break': [20],
+  'ma-bull': [5, 10],
+});
+
+/**
+ * 【2026-12-02 修复2】盘中动态破位判定（纯函数，可离线验收）。
+ *
+ * 数据口径（诚实标注）：盘中拿不到"今日定稿收盘价"，这里用**当日最后一根 1min bar 的 close
+ * 作为今日收盘价**，与历史日K拼成"临时当日K"后算 MA5/MA10/MA20。
+ * 因此盘中均线是【实时估算】，与收盘后真实 MA 有微小误差；触发时写 anomaly='ma_breakdown_intraday'
+ * 并在 UI 标注"盘中均线为实时估算"，绝不冒充收盘 MA。
+ *
+ * @param dailyK 历史日K（不含当日，按日期升序）
+ * @param dayBars 当日 1min bars（按时间升序）
+ * @param strategyId 战法 id（不在白名单 → null）
+ * @param today YYYY-MM-DD（用于拼当日K的 date）
+ * @returns 首个跌破关键均线的 bar 触发；数据不足/无跌破 → null
+ */
+export function evaluateIntradayMaBreakdown(
+  dailyK: KlineRow[],
+  dayBars: MinuteBar[],
+  strategyId: string,
+  today: string,
+): IntradayTrigger | null {
+  const periods = INTRADAY_MA_BREAKDOWN_WHITELIST[strategyId];
+  if (!periods || !dayBars.length) return null;
+
+  // 用最后一根 bar 的 close 当"今日收盘价"，拼当日K（open=首bar open, high/low=当日极值）
+  const last = dayBars[dayBars.length - 1];
+  const todayClose = last.close;
+  if (!Number.isFinite(todayClose) || !(todayClose > 0)) return null;
+  const dayK: KlineRow = {
+    date: today,
+    open: dayBars[0].open,
+    high: Math.max(...dayBars.map((b) => Math.max(b.open, b.close, b.high))),
+    low: Math.min(...dayBars.map((b) => Math.min(b.open, b.close, b.low))),
+    close: todayClose,
+    volume: dayBars.reduce((s, b) => s + (b.volume || 0), 0),
+  };
+  const rows = [...dailyK.filter((r) => r.date !== today), dayK];
+  const ma = calcMA(rows);
+  const idx = rows.length - 1;
+  const levels = periods.map((p) => (p === 5 ? ma.ma5[idx] : p === 10 ? ma.ma10[idx] : ma.ma20[idx]))
+    .filter((v): v is number => v != null && Number.isFinite(v) && v > 0);
+  if (!levels.length) return null; // 历史不足算不出 MA → 跳过，不误杀
+
+  // 逐根 bar 找首个 close 跌破任一关键均线的时刻（与固定止损止盈同一优先级：先到先成交）
+  // 用"实时估算 MA"（同一组 levels）逐根比较；盘中 MA 随最后价变动，这里以当前拼K的 MA 为线。
+  for (const b of dayBars) {
+    if (!Number.isFinite(b.close)) continue;
+    const broken = levels.some((lv) => b.close < lv);
+    if (broken) {
+      return { reason: 'ma_breakdown_intraday', sellPrice: b.close, barDate: b.date };
+    }
+  }
+  return null;
+}
+
+/**
  * 由触发结果构建平仓补丁：落 sellReason / sellPrice / sellDate / returnPct / holdDays /
  * status='closed' / monitorClosed=true（透明度标记），并保留原 anomalies。
  * 注意：holdDays 用自然日近似（tradingDaysBetween 无 refTradingDates 时按自然日），
@@ -118,11 +184,17 @@ export function buildIntradayClosePatch(
   const sellDate = trigger.barDate.length >= 10 ? trigger.barDate.slice(0, 10) : trigger.barDate;
   const buyDate = record.trade.buyDate;
   const holdDays = buyDate != null ? tradingDaysBetween(buyDate, sellDate) : null;
+  const cleanup = intradayCleanupFields(record);
+  // 【2026-12-02 修复2】盘中破均线：MA 由实时价拼当日K估算，必须标注口径（非收盘MA）
+  const anomalies = [...(cleanup.anomalies || [])];
+  if (trigger.reason === 'ma_breakdown_intraday' && !anomalies.includes('ma_breakdown_intraday')) {
+    anomalies.push('ma_breakdown_intraday');
+  }
 
   return {
     // 【洗白】1min 实时判定成功 = 成交清晰：恢复计入分母、清旧规则失效说明、
     // 升级规则版本、剔除历史歧义/未成交类 anomaly（详见 src/lib/intraday-cleanup.ts）。
-    ...intradayCleanupFields(record),
+    ...cleanup,
     sellReason: trigger.reason,
     sellPrice,
     sellDate,
@@ -130,5 +202,6 @@ export function buildIntradayClosePatch(
     holdDays,
     status: 'closed',
     monitorClosed: true,
+    anomalies,
   };
 }
