@@ -3468,6 +3468,47 @@ function runWatchAddedPriceAssertion() {
   }
 }
 
+// ───────── 自选股表头/数据列对齐（2026-12-02） ─────────
+function runWatchTableAlignmentAssertion() {
+  section('对齐 A1：表头与数据列数量、className 配对');
+  {
+    const src = fs.readFileSync('src/components/WatchList.tsx', 'utf8');
+    // 提取 thead 段与首个 tbody 行的 th/td
+    const thead = (src.match(/<thead>[\s\S]*?<\/thead>/) || [''])[0];
+    // 注意：用 <th[ >] 而非 <th[^>]*>，否则会把 <thead> 也算成一列
+    const headers = [...thead.matchAll(/<th(?=[\s>])[^>]*>/g)].map((m) => m[0]);
+    const firstTr = (src.match(/<tr key=\{item\.code\}>[\s\S]*?<\/tr>/) || [''])[0];
+    const cells = [...firstTr.matchAll(/<td(?=[\s>])[^>]*>/g)].map((m) => m[0]);
+    check(headers.length === 12 && cells.length === 12,
+      `表头${headers.length}列 / 数据${cells.length}列 一致（应 12）`);
+    // 每列 className 的 num 标记必须一致（表头有 num ⇔ 数据有 num）
+    const numOf = (s: string) => /className="[^"]*\bnum\b/.test(s);
+    let mismatch = 0;
+    for (let i = 0; i < Math.min(headers.length, cells.length); i++) {
+      if (numOf(headers[i]) !== numOf(cells[i])) mismatch++;
+    }
+    check(mismatch === 0, `表头/数据 num 对齐标记一致（不一致 ${mismatch} 列）`);
+    // 加入日期/涨幅列位置：应在现价之后（索引 3/4），不在代码名称中间
+    check(/<th className="mono">加入日期<\/th>/.test(thead) && headers[3]?.includes('mono'),
+      '加入日期列在现价之后（索引3）且用 mono');
+    check(headers[4]?.includes('num') && /<th className="num">加入后涨幅<\/th>/.test(thead),
+      '加入后涨幅列在索引4且用 num');
+  }
+
+  section('对齐 A2：CSS 优先级修复（数字列右对齐真正生效）');
+  {
+    const css = fs.readFileSync('src/styles/global.css', 'utf8');
+    check(/\.table th\.num,\s*\.table td\.num\s*\{[^}]*text-align:\s*right/.test(css),
+      '存在 .table th.num/.table td.num 高特异性右对齐规则');
+    check(/\.table-watch th,\s*\.table-watch td\s*\{[^}]*padding/.test(css),
+      '自选股表格专用收紧 padding');
+    check(/\.mono\s*\{[^}]*font-variant-numeric:\s*tabular-nums/.test(css),
+      'mono 列启用等宽数字（tabular-nums）');
+    const src = fs.readFileSync('src/components/WatchList.tsx', 'utf8');
+    check(src.includes('className="table table-watch"'), '表格使用专用 table-watch class');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -4053,6 +4094,7 @@ async function main() {
   runThreeRealismFixesAssertion();
   runCapabilityMatrixAssertion();
   runWatchAddedPriceAssertion();
+  runWatchTableAlignmentAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();

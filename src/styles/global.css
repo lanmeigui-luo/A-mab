@@ -358,11 +358,30 @@ body {
   background: #fafafa;
 }
 
+/* 【2026-12-02 表格对齐修复】数字列统一右对齐：
+   原 .num{text-align:right} 特异性 (0,1,0) 被 .table th/td (0,1,1) 覆盖，从未生效。
+   这里提高特异性到 (0,2,1)，确保表头与数据的数字列一致右对齐、上下对齐。 */
+.table th.num,
+.table td.num {
+  text-align: right;
+}
+/* 兼容非 .table 场景（如普通 span.num） */
 .num {
   text-align: right;
 }
 .mono {
   font-variant-numeric: tabular-nums;
+}
+
+/* 自选股表格列多（12列），收紧内边距避免横向挤压导致表头/数据错位 */
+.table-watch th,
+.table-watch td {
+  padding: 10px 8px;
+}
+.table-watch th.mono,
+.table-watch td.mono {
+  /* 日期等等宽文本列：固定最小宽度，避免不同日期长度导致列宽跳动 */
+  min-width: 84px;
 }
 
 .state {

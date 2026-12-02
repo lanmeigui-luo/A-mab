@@ -284,14 +284,16 @@ export function WatchList({ items, resp, error, onAdd, onBackfill, onRemove, onO
         <div className="empty">未找到匹配结果</div>
       ) : (
         <div className="table-wrap">
-          <table className="table">
+          {/* 列较多（12列）：专用 class 收紧 padding，避免横向挤压导致错位 */}
+          <table className="table table-watch">
             <thead>
               <tr>
                 <th>代码</th>
-                <th>加入日期</th>
-                <th className="num">加入后涨幅</th>
                 <th>名称</th>
                 <th className="num">现价</th>
+                {/* 【2026-12-02】新列放在现价之后，与数字列聚在一起，不插在代码/名称中间 */}
+                <th className="mono">加入日期</th>
+                <th className="num">加入后涨幅</th>
                 <th className="num">涨跌幅</th>
                 <th className="num">涨跌额</th>
                 <th className="num">换手率</th>
@@ -308,13 +310,13 @@ export function WatchList({ items, resp, error, onAdd, onBackfill, onRemove, onO
                 return (
                   <tr key={item.code}>
                     <td className="mono muted">{item.code}</td>
-                    <td className="mono muted">{addedAtToDate(item.addedAt) ?? DASH}</td>
-                    <td className="num mono" style={{ color: changeColor(addedReturnPct(quote?.price, item.addedPrice)) }}>
-                      {formatAddedReturn(addedReturnPct(quote?.price, item.addedPrice)) ?? DASH}
-                    </td>
                     <td>{quote?.name ?? item.name ?? DASH}</td>
                     <td className="num mono" style={{ color }}>
                       {fmtNum(quote?.price ?? null)}
+                    </td>
+                    <td className="mono muted">{addedAtToDate(item.addedAt) ?? DASH}</td>
+                    <td className="num mono" style={{ color: changeColor(addedReturnPct(quote?.price, item.addedPrice)) }}>
+                      {formatAddedReturn(addedReturnPct(quote?.price, item.addedPrice)) ?? DASH}
                     </td>
                     <td className="num mono" style={{ color }}>
                       {quote ? formatPct(quote.changePct) + '%' : DASH}
