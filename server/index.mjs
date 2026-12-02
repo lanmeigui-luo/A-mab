@@ -17,6 +17,7 @@ import { computeMarketStatus, loadHolidays } from './marketStatus.mjs';
 import * as tencent from './sources/tencent.mjs';
 import * as sina from './sources/sina.mjs';
 import * as rankSrc from './sources/sina_rank.mjs';
+import { resolveTrack, sourceOrderFor, klineSourceOrderFor, TRACK } from './source-track.mjs';
 import { runScreen, getCachedCtx, ensureCtx } from './screen.mjs';
 import { isKlineBatchValid } from './klineValidate.mjs';
 import { startScheduler, listSnapshotDates, readSnapshot, triggerSnapshotBackfill } from './winrateSnapshot.mjs';
@@ -204,26 +205,47 @@ const INDEX_CODES = new Set([
 ]);
 
 /**
- * 行情：通达信（主数据源，pytdx 直连）优先，失败降级腾讯 → 新浪。
+ * 行情：按场景分轨（2026-12-02 阶段1）。
+ *  - 轨道B batch（盘中监控/全市场扫描）：TDX 主源 → 腾讯 → 新浪（原口径零回归）；
+ *  - 轨道A interactive（自选股/详情/明细/指数）：腾讯主源 → 新浪 → TDX（TCP 直连慢，仅兜底）。
  *
- * 主源 + 补充源分工（需求 1.1）：
- *   通达信直连给出：现价/昨收/开/高/低/成交量/成交额/五档盘口
- *   通达信不提供：股票名称、换手率、流通市值、PE → 由腾讯作为补充源补齐
- * 指数不请求补充源（主源字段已足够）。
+ * 主源 + 补充源分工：
+ *   通达信直连给出：现价/昨收/开/高/低/成交量/成交额/五档盘口，但不给名称/换手/市值/PE；
+ *   腾讯作为主源时自带这些字段，无需补充；TDX 作为主源时需腾讯补齐。
+ *   指数不请求补充源（主源字段已足够）。
+ * @param {string[]} codes
+ * @param {'interactive'|'batch'} track 轨道（默认 interactive，交互优先快速）
  */
-async function getQuotes(codes) {
-  // 1) 主数据源：通达信
-  let tdxRes = null;
-  try {
-    tdxRes = await tdx.fetchQuotes(codes);
-    if (tdxRes?.ok) mark('tdx', true, tdxRes.elapsedMs);
-    else mark('tdx', false, null, tdxRes?.reason ?? 'tdx 返回 ok=false');
-  } catch (e) {
-    mark('tdx', false, null, e.message);
+async function getQuotes(codes, track = TRACK.INTERACTIVE) {
+  const order = sourceOrderFor(track);
+  const fetchers = {
+    tdx: (c) => tdx.fetchQuotes(c),
+    tencent: (c) => tencent.fetchQuotes(c),
+    sina: (c) => sina.fetchQuotes(c),
+  };
+  const needExtra = codes.some((c) => !INDEX_CODES.has(c));
+  let primary = null; // { id, res }
+
+  // 按轨道源顺序尝试主源
+  for (const id of order) {
+    try {
+      const r = await fetchers[id](codes);
+      if (r?.ok && r.rows?.length) {
+        mark(id, true, r.elapsedMs);
+        primary = { id, res: r };
+        break;
+      }
+      mark(id, false, null, r?.reason ?? `${id} 返回 ok=false`);
+    } catch (e) {
+      mark(id, false, null, e.message);
+    }
   }
 
-  if (tdxRes?.ok && tdxRes.rows?.length) {
-    const needExtra = codes.some((c) => !INDEX_CODES.has(c));
+  if (!primary) throw new Error(`全部行情通道不可用：${order.join('/')} 均失败`);
+
+  // TDX 主源：需腾讯补齐名称/换手/市值/PE（沿用原口径，零回归）
+  if (primary.id === 'tdx') {
+    const tdxRes = primary.res;
     let extra = null;
     let supplementedBy = null;
     if (needExtra) {
@@ -233,16 +255,13 @@ async function getQuotes(codes) {
         extra = new Map(t.rows.map((r) => [r.fullCode, r]));
         supplementedBy = 'tencent';
       } catch (e) {
-        // 补充源失败不影响主源结果，但必须如实记录（名称会缺失）
         mark('tencent', false, null, e.message);
       }
     }
-
     const rows = tdxRes.rows.map((r) => {
       const x = extra?.get(r.fullCode);
       return {
         ...r,
-        // 主源没有的字段由补充源补齐；补不到就保持 null，不用推断值
         name: x?.name ?? null,
         turnoverRate: x?.turnoverRate ?? null,
         floatMvYi: x?.floatMvYi ?? null,
@@ -250,18 +269,14 @@ async function getQuotes(codes) {
         pb: x?.pb ?? null,
         amplitude: x?.amplitude ?? null,
         limitUpPrice: x?.limitUpPrice ?? null,
-        volumeRatio: null, // 量比两个通道都不提供，保持「待接入」
+        volumeRatio: null,
         updatedAt: r.servertime ?? new Date().toISOString().slice(11, 19),
       };
     });
-
     const notes = [];
-    if (supplementedBy) {
-      notes.push('名称/换手率/流通市值/PE 由补充源（腾讯财经）补齐 —— 通达信行情接口不提供这些字段');
-    }
+    if (supplementedBy) notes.push('名称/换手率/流通市值/PE 由补充源（腾讯财经）补齐 —— 通达信行情接口不提供这些字段');
     notes.push('量比两个通道均不提供，显示「待接入」而非推测值');
     if (!needExtra) notes.push('指数行情全部来自通达信主源，未请求补充源');
-
     return {
       rows,
       missing: rows.some((r) => r.turnoverRate === null) ? ['换手率'] : [],
@@ -272,50 +287,37 @@ async function getQuotes(codes) {
       elapsedMs: tdxRes.elapsedMs,
       fetchedAt: new Date().toISOString(),
       notes,
+      track,
     };
   }
 
-  // 2) 主源不可用 → 降级腾讯
-  try {
-    const r = await tencent.fetchQuotes(codes);
-    mark('tencent', true, r.elapsedMs);
-    return {
-      rows: r.rows,
-      missing: r.missing || [],
-      source: 'tencent',
-      degraded: true,
-      sourceLabel: '腾讯财经（通达信主源不可用，已降级）',
-      elapsedMs: r.elapsedMs,
-      fetchedAt: new Date().toISOString(),
-      notes: [
-        '通达信主源不可用，已降级腾讯通道',
-        ...(r.rows.some((x) => x.volumeRatio === null)
-          ? ['量比不由该通道提供，显示为「待接入」而非推测值']
-          : []),
-      ],
-    };
-  } catch (e) {
-    mark('tencent', false, null, e.message);
+  // 腾讯/新浪主源：自带展示字段，直接返回，不额外补充
+  const r = primary.res;
+  const degraded = order[0] !== primary.id; // 非首选源命中即为降级
+  let sourceLabel;
+  const notes = [];
+  if (primary.id === 'tencent') {
+    sourceLabel = track === TRACK.BATCH
+      ? (degraded ? '腾讯财经（TDX 不可用，批量已降级）' : '腾讯财经（批量限流通道）')
+      : (degraded ? '腾讯财经（新浪不可用，已切换）' : '腾讯财经（交互主源）');
+    notes.push(...(degraded ? [`按 ${track} 轨道降级到腾讯通道`] : []));
+    notes.push(...(r.rows.some((x) => x.volumeRatio == null)
+      ? ['量比不由该通道提供，显示为「待接入」而非推测值'] : []));
+  } else {
+    sourceLabel = '新浪财经（二级降级通道）';
+    notes.push(`按 ${track} 轨道降级到新浪通道`);
   }
-
-  // 3) 最后降级新浪
-  try {
-    const r = await sina.fetchQuotes(codes);
-    mark('sina', true, r.elapsedMs);
-    return {
-      rows: r.rows,
-      missing: [],
-      source: 'sina',
-      degraded: true,
-      sourceLabel: '新浪财经（二级降级通道）',
-      elapsedMs: r.elapsedMs,
-      fetchedAt: new Date().toISOString(),
-      notes: ['通达信主源与腾讯通道均不可用，已降级新浪'],
-    };
-  } catch (e2) {
-    mark('sina', false, null, e2.message);
-    throw new Error('全部行情通道不可用：tdx/tencent/sina 均失败');
-  }
+  return {
+    rows: r.rows,
+    missing: r.missing || [],
+    source: primary.id,
+    degraded,
+    sourceLabel,
+    elapsedMs: r.elapsedMs,
+    fetchedAt: new Date().toISOString(),
+    notes,
+    track,
+  };
 }
 
 function json(res, code, payload) {
@@ -408,7 +410,11 @@ const server = http.createServer(async (req, res) => {
         .filter(Boolean)
         .slice(0, 200);
       if (!codes.length) return json(res, 400, { error: 'codes 不能为空' });
-      const data = await withCache('quote:' + codes.join(','), 2000, () => getQuotes(codes));
+      // 分轨：前端显式 track='batch'（盘中监控/批量扫描）走 TDX 优先，其余交互走腾讯优先。
+      // 未显式声明时由 resolveTrack 按数量启发式兜底（>=20 视为批量）。
+      const trackParam = url.searchParams.get('track');
+      const track = resolveTrack({ codes, track: trackParam === 'batch' || trackParam === 'interactive' ? trackParam : undefined });
+      const data = await withCache(`quote:${track}:` + codes.join(','), 2000, () => getQuotes(codes, track));
       return json(res, 200, data);
     }
 
@@ -418,7 +424,34 @@ const server = http.createServer(async (req, res) => {
       const fq = url.searchParams.get('fq') || 'qfq';
       const count = Math.min(Number(url.searchParams.get('count') || 120), 800);
       if (!code) return json(res, 400, { error: 'code 不能为空' });
-      const data = await withCache(`kline:${code}:${period}:${fq}:${count}`, 30000, async () => {
+      const klineTrackParam = url.searchParams.get('track');
+      const klineTrack = klineTrackParam === 'batch' ? TRACK.BATCH : TRACK.INTERACTIVE;
+      const data = await withCache(`kline:${klineTrack}:${code}:${period}:${fq}:${count}`, 30000, async () => {
+        // 分轨（阶段1）：interactive 单只 K 线先走腾讯（HTTP + 原生复权、交互快）；
+        // batch 保持原 TDX 优先口径（下方逻辑零回归）。
+        if (klineTrack === TRACK.INTERACTIVE) {
+          try {
+            const t = await tencent.fetchKline(code, period, fq, count);
+            if (t?.ok && t.rows?.length) {
+              mark('tencent', true, t.elapsedMs);
+              return {
+                rows: t.rows,
+                source: 'tencent',
+                sourceLabel: '腾讯财经（交互主源）',
+                period,
+                fq: t.fq ?? fq,
+                degraded: false,
+                elapsedMs: t.elapsedMs,
+                fetchedAt: new Date().toISOString(),
+                notes: t.notes ?? [],
+                track: klineTrack,
+              };
+            }
+            mark('tencent', false, null, t?.reason ?? 'tencent 返回空');
+          } catch (e) {
+            mark('tencent', false, null, e.message);
+          }
+        }
         // 1) 主数据源：通达信（日线支持自算前/后复权；分钟线原生不复权）
         let r = null;
         let tdxCorrupt = false;

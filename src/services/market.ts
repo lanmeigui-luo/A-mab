@@ -95,10 +95,18 @@ async function post<T>(path: string, body: unknown): Promise<T> {
 
 export const marketApi = {
   health: () => get<HealthInfo>('/api/health'),
-  quotes: (codes: string[]) => get<QuoteResponse>('/api/quote?codes=' + encodeURIComponent(codes.join(','))),
-  kline: (code: string, period = 'day', fq = 'qfq', count = 120) =>
+  /**
+   * 行情报价。track='batch' 表示批量请求（盘中监控/全市场扫描）走 TDX 主源；
+   * 默认交互走腾讯主源（TCP 直连的 TDX 在交互场景延迟高于 HTTP+缓存的腾讯）。
+   */
+  quotes: (codes: string[], track?: 'batch' | 'interactive') =>
+    get<QuoteResponse>(
+      '/api/quote?codes=' + encodeURIComponent(codes.join(',')) + (track ? '&track=' + track : ''),
+    ),
+  kline: (code: string, period = 'day', fq = 'qfq', count = 120, track?: 'batch' | 'interactive') =>
     get<KlineResponse>(
-      `/api/kline?code=${encodeURIComponent(code)}&period=${period}&fq=${fq}&count=${count}`,
+      `/api/kline?code=${encodeURIComponent(code)}&period=${period}&fq=${fq}&count=${count}` +
+        (track ? '&track=' + track : ''),
     ),
   /** 分时（腾讯当日分钟序列）。code 为带市场前缀的 fullCode，如 sh600519 */
   minute: async (code: string): Promise<MinuteResponse> => {

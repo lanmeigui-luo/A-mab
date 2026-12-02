@@ -429,7 +429,8 @@ export function useIntradayMonitor(): void {
       const codes = [...groups.keys()].slice(0, QUOTE_BATCH);
       if (codes.length) {
         try {
-          const res = await marketApi.quotes(codes.map(toFullCode));
+          // 盘中监控粗筛是后台批量请求 → track='batch' 走 TDX 主源（交互请求默认走腾讯）
+          const res = await marketApi.quotes(codes.map(toFullCode), 'batch');
           for (const q of res.rows ?? []) quotes.set(normCode(q.code || q.fullCode), q);
         } catch {
           quotes = new Map(); // 粗筛不可用 → 保守放行，绝不因限流漏判

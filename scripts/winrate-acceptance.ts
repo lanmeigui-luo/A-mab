@@ -3023,6 +3023,62 @@ function runIntradayExpiryWiringAssertion() {
   }
 }
 
+// ───────── 数据源分轨路由（2026-12-02 阶段1：交互→腾讯 / 批量→TDX） ─────────
+async function runSourceTrackAssertion() {
+  section('分轨路由 S1：resolveTrack 按显式 signal 与数量启发式判定');
+  {
+    const importEsm = new Function('specifier', 'return import(specifier);') as (s: string) => Promise<any>;
+    const mod = await importEsm(pathToFileURL(path.resolve('server/source-track.mjs')).href);
+    const { resolveTrack, sourceOrderFor, klineSourceOrderFor, TRACK, BATCH_CODE_THRESHOLD } = mod;
+
+    check(resolveTrack({ codes: ['sh600519'] }) === TRACK.INTERACTIVE, '单只无 signal → 交互');
+    check(resolveTrack({ codes: ['sh600519'], track: 'interactive' }) === TRACK.INTERACTIVE, '显式 interactive → 交互');
+    check(resolveTrack({ codes: ['sh600519'], track: 'batch' }) === TRACK.BATCH, '显式 batch → 批量（盘中监控）');
+    const many = Array.from({ length: BATCH_CODE_THRESHOLD }, (_, i) => 'sh' + String(600000 + i));
+    check(resolveTrack({ codes: many }) === TRACK.BATCH, `>=${BATCH_CODE_THRESHOLD} 只无 signal → 批量`);
+    const few = many.slice(0, BATCH_CODE_THRESHOLD - 1);
+    check(resolveTrack({ codes: few }) === TRACK.INTERACTIVE, '少于阈值 → 交互');
+    check(resolveTrack({ codes: [], isMacro: true }) === TRACK.MACRO, '宏观标记 → macro（不走行情轨）');
+    // 显式 signal 优先于数量：多只但标 interactive 仍走交互
+    check(resolveTrack({ codes: many, track: 'interactive' }) === TRACK.INTERACTIVE, '显式 interactive 覆盖数量启发式');
+  }
+
+  section('分轨路由 S2：源顺序（交互腾讯优先 / 批量TDX优先 / 宏观不路由）');
+  {
+    const importEsm = new Function('specifier', 'return import(specifier);') as (s: string) => Promise<any>;
+    const mod = await importEsm(pathToFileURL(path.resolve('server/source-track.mjs')).href);
+    const { sourceOrderFor, klineSourceOrderFor } = mod;
+    check(JSON.stringify(sourceOrderFor('interactive')) === JSON.stringify(['tencent', 'sina', 'tdx']),
+      '交互源顺序 腾讯→新浪→TDX');
+    check(JSON.stringify(sourceOrderFor('batch')) === JSON.stringify(['tdx', 'tencent', 'sina']),
+      '批量源顺序 TDX→腾讯→新浪（零回归）');
+    check(sourceOrderFor('macro').length === 0, '宏观不返回行情源');
+    check(JSON.stringify(klineSourceOrderFor('interactive')) === JSON.stringify(['tencent', 'tdx']),
+      '交互K线 腾讯→TDX');
+    check(klineSourceOrderFor('batch')[0] === 'tdx', '批量K线 TDX 优先');
+  }
+
+  section('分轨路由 S3：接线静态断言（Node路由 + 前端批量标记 + 宏观不动）');
+  {
+    const idx = fs.readFileSync('server/index.mjs', 'utf8');
+    check(idx.includes("from './source-track.mjs'"), 'Node 服务引入分轨模块');
+    check(idx.includes('resolveTrack({ codes, track: trackParam'), '/api/quote 读取 track 参数并路由');
+    check(idx.includes('getQuotes(codes, track)'), 'getQuotes 接收轨道');
+    check(idx.includes('`quote:${track}:`'), '缓存 key 含 track（交互/批量不互相污染）');
+    check(idx.includes('klineTrack === TRACK.INTERACTIVE'), 'K线交互走腾讯优先');
+    check(idx.includes('source: \'tdx\''), 'TDX 主源口径保留（批量零回归）');
+    const svc = fs.readFileSync('src/services/market.ts', 'utf8');
+    check(svc.includes("track?: 'batch' | 'interactive'"), '前端 marketApi 支持 track 参数');
+    const mon = fs.readFileSync('src/hooks/useIntradayMonitor.ts', 'utf8');
+    check(mon.includes("marketApi.quotes(codes.map(toFullCode), 'batch')"), '盘中监控粗筛标记 batch');
+    // 宏观路由保持不动：sidecar ROUTES 仍含这些宏观端点
+    const side = fs.readFileSync('sidecar/server.py', 'utf8');
+    for (const r of ['/board', '/market', '/fund', '/limitup']) {
+      check(side.includes(r) || side.includes(r.slice(1)), `宏观端点 ${r} 仍在 sidecar（未路由到TDX）`);
+    }
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -3602,6 +3658,7 @@ async function main() {
   await runLimitUpPerStrategyAssertion();
   runExpiryExitAssertion();
   runIntradayExpiryWiringAssertion();
+  await runSourceTrackAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();
