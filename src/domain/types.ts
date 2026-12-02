@@ -150,7 +150,7 @@ export interface TurnoverStats {
 export interface HealthInfo {
   ok: boolean;
   channels: Record<string, { ok: number; fail: number; lastMs: number | null; lastError: string | null; lastOkAt?: string | null }>;
-  /** 主数据源：通达信直连（pytdx），不再依赖 WorkBuddy 会话 */
+  /** 主数据源：通达信直连（eltdx），不再依赖 WorkBuddy 会话 */
   tdxMcp: {
     available: boolean;
     mode?: string;
@@ -162,6 +162,15 @@ export interface HealthInfo {
     fetchedAt?: string | null;
     calls?: { ok: number; fail: number };
   };
+  /** 阶段3：数据源健康状态机汇总 */
+  sourceHealth?: Record<string, {
+    state: 'HEALTHY' | 'DOWN' | 'HALF_OPEN';
+    label: string;
+    consecutiveFailures: number;
+    lastError: string | null;
+    lastSuccessAt: number | null;
+    nextProbeInMs: number | null;
+  }>;
 }
 
 /** 大盘指数定义（需求第五章） */

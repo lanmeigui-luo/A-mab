@@ -3144,6 +3144,80 @@ async function runTdxAdaptAssertion() {
   }
 }
 
+// ───────── 数据源健康状态机（2026-12-02 阶段3） ─────────
+async function runSourceHealthAssertion() {
+  const importEsm = new Function('specifier', 'return import(specifier);') as (s: string) => Promise<any>;
+  const mod = await importEsm(pathToFileURL(path.resolve('server/source-health.mjs')).href);
+  const H = mod;
+
+  section('健康状态机 H1：连续3次失败降级 DOWN');
+  {
+    let s = H.createHealthState();
+    check(s.state === 'HEALTHY', '初始 HEALTHY');
+    s = H.recordFailure(s, 1000, 'timeout');
+    check(s.state === 'HEALTHY' && s.consecutiveFailures === 1, '第1次失败仍 HEALTHY');
+    s = H.recordFailure(s, 2000, 'timeout');
+    check(s.state === 'HEALTHY' && s.consecutiveFailures === 2, '第2次失败仍 HEALTHY');
+    s = H.recordFailure(s, 3000, 'timeout');
+    check(s.state === 'DOWN' && s.justDowngraded === true, '第3次失败 → DOWN 且标记 justDowngraded');
+    check(!H.isSourceUsable(s), 'DOWN 源不可用于业务请求');
+  }
+
+  section('健康状态机 H2：探活调度（2分钟）与半开恢复');
+  {
+    let s = H.createHealthState();
+    s = H.recordFailure(s, 1000); s = H.recordFailure(s, 2000); s = H.recordFailure(s, 3000);
+    check(H.shouldProbe(s, 3000 + 60_000) === false, 'DOWN 后 1 分钟不探活');
+    check(H.shouldProbe(s, 3000 + 2 * 60_000) === true, 'DOWN 后 2 分钟触发探活');
+    s = H.onProbeResult(s, true, 3000 + 2 * 60_000);
+    check(s.state === 'HALF_OPEN' && s.justHalfOpen === true, '探活成功 → HALF_OPEN');
+    check(H.isSourceUsable(s), 'HALF_OPEN 可用于下一周期尝试接管');
+    s = H.recordSuccess(s, 3000 + 3 * 60_000);
+    check(s.state === 'HALF_OPEN', '半开后第1次业务成功仍 HALF_OPEN');
+    s = H.recordSuccess(s, 3000 + 4 * 60_000);
+    check(s.state === 'HEALTHY' && s.justRecovered === true, '半开连续2次成功 → HEALTHY + justRecovered');
+  }
+
+  section('健康状态机 H3：探活失败保持 DOWN 并推迟探活');
+  {
+    let s = H.createHealthState();
+    s = H.recordFailure(s, 1000); s = H.recordFailure(s, 2000); s = H.recordFailure(s, 3000);
+    s = H.onProbeResult(s, false, 3000 + 2 * 60_000, 'still down');
+    check(s.state === 'DOWN' && s.consecutiveFailures === H.FAIL_THRESHOLD, '探活失败保持 DOWN、失败计数不清零');
+    check(H.shouldProbe(s, 3000 + 2 * 60_000 + 60_000) === false, '探活失败后 1 分钟不重复探活');
+  }
+
+  section('15% 平滑校验 H4：切源首周期偏离熔断');
+  {
+    const bad = H.checkPriceDeviation(8.4, 10, 0.15);
+    check(bad.safe === false && Math.abs(bad.deviation - 0.16) < 1e-9,
+      `新价8.4/旧价10 偏离16%>15% → 熔断（实际 deviation=${bad.deviation}）`);
+    check(bad.reason.includes('本周期熔断'), '熔断原因写明本周期熔断该票');
+    const ok = H.checkPriceDeviation(10.5, 10, 0.15);
+    check(ok.safe === true && ok.deviation === 0.05, '偏离5% → 安全，用新价反推基准');
+    const up = H.checkPriceDeviation(11.6, 10, 0.15);
+    check(up.safe === false, '向上偏离16%同样熔断（防除权假暴涨/错价）');
+    check(H.checkPriceDeviation(null, 10, 0.15).safe === false, '新价缺失 → 保守熔断');
+    check(H.checkPriceDeviation(10, 0, 0.15).safe === false, '旧价非正 → 保守熔断');
+  }
+
+  section('阶段3接线 H5：index.mjs 状态机 + 15%校验 + UI提示');
+  {
+    const idx = fs.readFileSync('server/index.mjs', 'utf8');
+    check(idx.includes("from './source-health.mjs'"), 'Node 服务引入状态机');
+    check(idx.includes('isSourceUsable(sourceStates[id])'), 'getQuotes 按状态跳过 DOWN 源');
+    check(idx.includes('maybeProbeAll()'), 'getQuotes 顺带执行探活');
+    check(idx.includes('applySmoothCheck(rows'), '主源返回前做 15% 平滑校验');
+    check(idx.includes('applySmoothCheck(r.rows'), '备源返回前做 15% 平滑校验');
+    check(idx.includes('sourceHealth: Object.fromEntries'), '/api/health 透出状态机汇总');
+    const st = fs.readFileSync('src/components/SourceStatusBar.tsx', 'utf8');
+    check(st.includes('health?.sourceHealth'), '前端状态栏读 sourceHealth');
+    check(st.includes('s.state !== \'HEALTHY\''), '仅非 HEALTHY 显示提示');
+    const ty = fs.readFileSync('src/domain/types.ts', 'utf8');
+    check(ty.includes("state: 'HEALTHY' | 'DOWN' | 'HALF_OPEN'"), 'HealthInfo 类型含三态');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -3725,6 +3799,7 @@ async function main() {
   runIntradayExpiryWiringAssertion();
   await runSourceTrackAssertion();
   await runTdxAdaptAssertion();
+  await runSourceHealthAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();

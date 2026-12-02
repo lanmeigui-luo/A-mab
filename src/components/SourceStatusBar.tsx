@@ -18,13 +18,20 @@ export function SourceStatusBar({ health, error, onReconnect, reconnecting, retr
   const tdx = health?.tdxMcp;
   const tencent = health?.channels?.tencent;
   const sina = health?.channels?.sina;
+  const sh = health?.sourceHealth;
+  const tdxH = sh?.tdx;
+  const txH = sh?.tencent;
+  // 阶段3：状态机非 HEALTHY 的源优先显示（降级/恢复提示），HEALTHY 不打扰用户
+  const degraded = [tdxH, txH, sh?.sina].filter(
+    (s): s is NonNullable<typeof s> => !!s && s.state !== 'HEALTHY',
+  );
 
   return (
     <header className="status-bar">
       <span className={`dot ${health?.ok ? 'ok' : 'bad'}`} />
       <strong>A股博弈雷达</strong>
 
-      {/* 主数据源：通达信直连（pytdx，不依赖 WorkBuddy 会话） */}
+      {/* 主数据源：通达信直连（eltdx，不依赖 WorkBuddy 会话） */}
       <span
         className={`chip ${tdx?.available ? 'ok' : 'warn'}`}
         title={tdx?.reason ?? (tdx?.plan || '')}
@@ -33,6 +40,19 @@ export function SourceStatusBar({ health, error, onReconnect, reconnecting, retr
         {tdx?.elapsedMs != null ? ` · ${tdx.elapsedMs}ms` : ''}
         {tdx?.calls && tdx.calls.fail > 0 ? ` · 失败 ${tdx.calls.fail}` : ''}
       </span>
+
+      {/* 阶段3：健康状态机提示（降级/探活/恢复）——非 HEALTHY 才显示 */}
+      {degraded.map((s) => (
+        <span
+          key={s.label}
+          className={`chip ${s.state === 'DOWN' ? 'warn' : 'info'}`}
+          title={s.lastError ?? s.label}
+        >
+          {s.label}
+          {s.nextProbeInMs != null && s.nextProbeInMs > 0
+            ? ` · ${Math.ceil(s.nextProbeInMs / 1000)}s 后探活` : ''}
+        </span>
+      ))}
 
       {tencent && (
         <span className={`chip ${tencent.lastError ? 'warn' : 'info'}`}>

@@ -18,6 +18,10 @@ import * as tencent from './sources/tencent.mjs';
 import * as sina from './sources/sina.mjs';
 import * as rankSrc from './sources/sina_rank.mjs';
 import { resolveTrack, sourceOrderFor, klineSourceOrderFor, TRACK } from './source-track.mjs';
+import {
+  createHealthState, recordFailure, recordSuccess, onProbeResult, shouldProbe,
+  isSourceUsable, checkPriceDeviation, statusLabel, SOURCE_STATE,
+} from './source-health.mjs';
 import { runScreen, getCachedCtx, ensureCtx } from './screen.mjs';
 import { isKlineBatchValid } from './klineValidate.mjs';
 import { startScheduler, listSnapshotDates, readSnapshot, triggerSnapshotBackfill } from './winrateSnapshot.mjs';
@@ -77,6 +81,15 @@ const channelHealth = {
   akshare: { ok: 0, fail: 0, lastMs: null, lastError: null, lastOkAt: null, enabled: false },
 };
 
+// 【2026-12-02 阶段3】数据源健康状态机实例（tdx/tencent/sina）
+const sourceStates = {
+  tdx: createHealthState(),
+  tencent: createHealthState(),
+  sina: createHealthState(),
+};
+/** 切源首周期的旧价快照：fullCode → { price, source }，供 15% 平滑校验 */
+const lastPriceBySource = new Map();
+
 function mark(channel, ok, ms, err) {
   const h = channelHealth[channel];
   if (!h) return;
@@ -89,6 +102,60 @@ function mark(channel, ok, ms, err) {
     h.fail++;
     h.lastError = String(err || 'unknown').slice(0, 200);
   }
+  // 同步推进状态机（akshare 等宏观源暂不接状态机，只保留计数）
+  const st = sourceStates[channel];
+  if (!st) return;
+  sourceStates[channel] = ok
+    ? recordSuccess(st, Date.now())
+    : recordFailure(st, Date.now(), err);
+}
+
+/** 探活执行器：DOWN 且到点，用轻量报价探活（单只票），成功→HALF_OPEN */
+async function probeSource(id) {
+  const st = sourceStates[id];
+  if (!st || !shouldProbe(st, Date.now())) return;
+  const probeCode = id === 'tdx' ? 'sh600519' : 'sh600519';
+  try {
+    const fetcher = id === 'tdx' ? tdx.fetchQuotes : id === 'tencent' ? tencent.fetchQuotes : sina.fetchQuotes;
+    const r = await fetcher([probeCode]);
+    const ok = r?.ok === true || (Array.isArray(r?.rows) && r.rows.length > 0);
+    sourceStates[id] = onProbeResult(st, ok, Date.now(), ok ? null : 'probe 空数据');
+  } catch (e) {
+    sourceStates[id] = onProbeResult(st, false, Date.now(), e.message);
+  }
+}
+
+/** 轻量探活调度：每次 getQuotes 调用顺带检查（不另起定时器，避免多进程重复探活） */
+function maybeProbeAll() {
+  for (const id of Object.keys(sourceStates)) void probeSource(id);
+}
+
+/**
+ * 【2026-12-02 阶段3】切源 15% 平滑校验：
+ *  - 若该票上一源价格存在、且本次新价偏离 >15% → 标 priceDeviationBlocked=true，
+ *    调用方（盘中监控）须对该票本周期熔断买卖判定（防除权日假暴跌/数据源错价）；
+ *  - 无论是否熔断，都用新价刷新快照（反推修正基准），下一周期恢复正常。
+ * 纯比对逻辑走 checkPriceDeviation；这里只负责快照读写（带副作用）。
+ */
+function applySmoothCheck(rows, sourceId) {
+  const now = Date.now();
+  for (const row of rows) {
+    const code = row?.fullCode;
+    const price = row?.price;
+    if (!code || !(price > 0)) continue;
+    const prev = lastPriceBySource.get(code);
+    if (prev && prev.source !== sourceId) {
+      const verdict = checkPriceDeviation(price, prev.price, 0.15);
+      if (!verdict.safe) {
+        row.priceDeviationBlocked = true;
+        row.priceDeviationPct = verdict.deviation != null ? +(verdict.deviation * 100).toFixed(2) : null;
+        row.priceDeviationNote = verdict.reason;
+      }
+    }
+    // 用新价刷新快照（无论是否熔断，下一周期以新价为基准）
+    lastPriceBySource.set(code, { price, source: sourceId, at: now });
+  }
+  return rows;
 }
 
 async function withCache(key, ttlMs, producer) {
@@ -217,6 +284,7 @@ const INDEX_CODES = new Set([
  * @param {'interactive'|'batch'} track 轨道（默认 interactive，交互优先快速）
  */
 async function getQuotes(codes, track = TRACK.INTERACTIVE) {
+  maybeProbeAll(); // 顺带执行到点的轻量探活（DOWN → HALF_OPEN）
   const order = sourceOrderFor(track);
   const fetchers = {
     tdx: (c) => tdx.fetchQuotes(c),
@@ -226,11 +294,13 @@ async function getQuotes(codes, track = TRACK.INTERACTIVE) {
   const needExtra = codes.some((c) => !INDEX_CODES.has(c));
   let primary = null; // { id, res }
 
+  // 【2026-12-02 阶段3】跳过 DOWN 源；若全部 DOWN 则兜底仍按原顺序尝试（避免全断白屏）。
+  const usableOrder = order.filter((id) => isSourceUsable(sourceStates[id]));
+  const tryOrder = usableOrder.length ? usableOrder : order;
+
   // 按轨道源顺序尝试主源
-  // 【2026-12-02 修复】源契约不统一：tdx.fetchQuotes 返回 {ok,rows}，
-  // 而 tencent/sina.fetchQuotes 只返回 {rows}（无 ok 字段）。成功判定必须兼容两者，
-  // 否则交互轨道的腾讯/新浪永远被跳过、错误落到 TDX（交互延迟降级失效）。
-  for (const id of order) {
+  // 【源契约修复】tdx 返回 {ok,rows}，tencent/sina 只返回 {rows}（无 ok），成功判定兼容两者。
+  for (const id of tryOrder) {
     try {
       const r = await fetchers[id](codes);
       const succeeded = r?.ok === true || (Array.isArray(r?.rows) && r.rows.length > 0);
@@ -245,7 +315,7 @@ async function getQuotes(codes, track = TRACK.INTERACTIVE) {
     }
   }
 
-  if (!primary) throw new Error(`全部行情通道不可用：${order.join('/')} 均失败`);
+  if (!primary) throw new Error(`全部行情通道不可用：${tryOrder.join('/')} 均失败`);
 
   // TDX 主源：需腾讯补齐名称/换手/市值/PE（沿用原口径，零回归）
   if (primary.id === 'tdx') {
@@ -281,6 +351,7 @@ async function getQuotes(codes, track = TRACK.INTERACTIVE) {
     if (supplementedBy) notes.push('名称/换手率/流通市值/PE 由补充源（腾讯财经）补齐 —— 通达信行情接口不提供这些字段');
     notes.push('量比两个通道均不提供，显示「待接入」而非推测值');
     if (!needExtra) notes.push('指数行情全部来自通达信主源，未请求补充源');
+    applySmoothCheck(rows, 'tdx'); // 切源 15% 平滑校验
     return {
       rows,
       missing: rows.some((r) => r.turnoverRate === null) ? ['换手率'] : [],
@@ -311,6 +382,7 @@ async function getQuotes(codes, track = TRACK.INTERACTIVE) {
     sourceLabel = '新浪财经（二级降级通道）';
     notes.push(`按 ${track} 轨道降级到新浪通道`);
   }
+  applySmoothCheck(r.rows, primary.id); // 切源 15% 平滑校验
   return {
     rows: r.rows,
     missing: r.missing || [],
@@ -392,6 +464,18 @@ const server = http.createServer(async (req, res) => {
         },
         mock: process.env.MOCK === '1',
         channels: channelHealth,
+        // 【阶段3】数据源健康状态机汇总（UI 顶部提示用）
+        sourceHealth: Object.fromEntries(
+          Object.entries(sourceStates).map(([id, st]) => [id, {
+            state: st.state,
+            label: statusLabel(id, st),
+            consecutiveFailures: st.consecutiveFailures,
+            lastError: st.lastError,
+            lastSuccessAt: st.lastSuccessAt,
+            nextProbeInMs: st.state === SOURCE_STATE.DOWN && st.lastProbeAt != null
+              ? Math.max(0, 2 * 60 * 1000 - (Date.now() - st.lastProbeAt)) : null,
+          }]),
+        ),
         tdxMcp: {
           available: !!tdxLive?.ok,
           mode: 'eltdx 直连行情服务器',
