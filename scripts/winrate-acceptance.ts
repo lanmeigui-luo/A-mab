@@ -112,6 +112,9 @@ import {
 import {
   addedAtToDate, resolveAddedPrice, addedReturnPct, formatAddedReturn,
 } from '../src/lib/watch-added-price';
+import {
+  shouldDeferSettleUntilClose, nextTradingDayAfter, SETTLE_CLOSE_MINS,
+} from '../src/lib/settle-guards';
 
 // ───────── 断言工具 ─────────
 let passed = 0;
@@ -3509,6 +3512,69 @@ function runWatchTableAlignmentAssertion() {
   }
 }
 
+// ───────── 日K兜底「卖出日未收盘」守卫（2026-12-03 实盘事故） ─────────
+function runSettleCloseGuardAssertion() {
+  section('守卫 G1：T+1 卖出日为今天、盘中 → 跳过日K结算');
+  {
+    check(SETTLE_CLOSE_MINS === 900, '收盘基线 15:00=900分钟');
+    const base = { buyDate: '2026-12-02', todayStr: '2026-12-03', isTodayWeekday: true };
+    const at10 = shouldDeferSettleUntilClose({ ...base, nowMins: 10 * 60 });
+    check(at10.defer === true && at10.sellDate === '2026-12-03',
+      `12-03 10:00 → 跳过（实际 ${JSON.stringify(at10)}）`);
+    const at930 = shouldDeferSettleUntilClose({ ...base, nowMins: 9 * 60 + 30 });
+    check(at930.defer === true, '开盘 09:30 → 跳过（隔夜清仓/量价背离都不提前触发）');
+  }
+
+  section('守卫 G2：15:00 后 / 非卖出日 → 日K兜底照常');
+  {
+    const base = { buyDate: '2026-12-02', todayStr: '2026-12-03', isTodayWeekday: true };
+    const at1530 = shouldDeferSettleUntilClose({ ...base, nowMins: 15 * 60 + 30 });
+    check(at1530.defer === false, '15:30 → 允许结算（完整日K兜底）');
+    const atExact = shouldDeferSettleUntilClose({ ...base, nowMins: 15 * 60 });
+    check(atExact.defer === false, '15:00 整 → 允许结算');
+    const otherDay = shouldDeferSettleUntilClose({ ...base, todayStr: '2026-12-04', nowMins: 10 * 60 });
+    check(otherDay.defer === false && otherDay.sellDate === '2026-12-03',
+      '卖出日非今天 → 不拦截（历史open记录照常结算）');
+    check(shouldDeferSettleUntilClose({ ...base, nowMins: 600, isTodayWeekday: false }).defer === false,
+      '周末不拦截');
+    check(shouldDeferSettleUntilClose({ buyDate: null, todayStr: '2026-12-03', nowMins: 600, isTodayWeekday: true }).defer === false,
+      '买入日缺失 → 不误拦截');
+  }
+
+  section('守卫 G3：T+1 卖出日按交易日计算（跨周末/交易日历）');
+  {
+    // 2026-12-04 是周五 → 下一交易日 12-07 周一
+    check(nextTradingDayAfter('2026-12-04') === '2026-12-07', '周五买入 → 下周一卖出（跳周末）');
+    check(nextTradingDayAfter('2026-12-02') === '2026-12-03', '周三买入 → 周四卖出');
+    const holidays = ['2026-12-02', '2026-12-04', '2026-12-07'];
+    check(nextTradingDayAfter('2026-12-03', holidays) === '2026-12-04',
+      '有交易日历 → 严格取日历中下一日（可含周末节假日）');
+    const friHoliday = shouldDeferSettleUntilClose({
+      buyDate: '2026-12-04', todayStr: '2026-12-07', nowMins: 600, isTodayWeekday: true,
+    });
+    check(friHoliday.defer === true && friHoliday.sellDate === '2026-12-07',
+      '周一为T+1时 10:00 同样跳过');
+  }
+
+  section('守卫 G4：接线（settleOpenRecords 第三条守卫 + 动态离场不提前）');
+  {
+    const hook = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+    check(hook.includes("from '../lib/settle-guards'"), '结算 hook 引入守卫纯函数');
+    check(hook.includes('tPlus1Guard.defer'), '第三条守卫并入 beforeClose 跳过条件');
+    check(hook.includes('ordinaryIntradayDay || overnightRecordDay || tPlus1Guard.defer'),
+      '三条守卫并列（买入日/记录日/T+1卖出日）');
+    // 守卫必须放在拉K线之前（否则已用盘中K结算了才跳过毫无意义）
+    const guardPos = hook.indexOf('tPlus1Guard.defer');
+    const klinePos = hook.indexOf('await marketApi.kline(toFullCode(rec.code)');
+    check(guardPos > 0 && klinePos > 0 && guardPos < klinePos,
+      '守卫在拉日K之前（不会用盘中K提前结算）');
+    // 动态离场规则只在日K引擎产出；守卫后盘中不会触发
+    const sim = fs.readFileSync('src/lib/winrate-sim.ts', 'utf8');
+    check(sim.includes("'volume_price_divergence'") && sim.includes("sellReason = 'overnight_exit'"),
+      '动态离场(量价背离/隔夜清仓)确由日K引擎产出——必须被守卫拦在收盘前');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -4095,6 +4161,7 @@ async function main() {
   runCapabilityMatrixAssertion();
   runWatchAddedPriceAssertion();
   runWatchTableAlignmentAssertion();
+  runSettleCloseGuardAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();

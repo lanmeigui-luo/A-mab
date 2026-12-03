@@ -67,6 +67,7 @@ import {
 } from '../domain/winrate';
 import { useWinRateStore, getLiveRecords, applyMinuteResolution, registerMinuteResolver } from './useWinRateStore';
 import { isWithinRecordWindow, isWeekday, MARKET_CLOSE_MINS } from '../lib/tradingTime';
+import { shouldDeferSettleUntilClose } from '../lib/settle-guards';
 import { dedupeRecords } from '../lib/record-dedupe';
 import { toFullCode } from '../lib/full-code';
 import { isOvernightWindowRecord, selectOvernightConfirmedHits } from '../lib/overnight-entry';
@@ -593,7 +594,19 @@ export function useWinRateRecorder() {
           rec.entryStyle != null &&
           rec.entryStyle !== 'daily_only';
         const overnightRecordDay = isOvernightWindowRecord(rec) && rec.date === todayStr;
-        if (beforeClose && (ordinaryIntradayDay || overnightRecordDay)) {
+        // 【2026-12-03 实盘事故守卫】第三条：卖出日(T+1)==今天且未收盘 → 强制跳过。
+        // 实盘证据：时空科技(12-02买入/12-03开盘被隔夜清仓)、华友钴业(盘中实时价33.28被判量价背离)。
+        // 根因：当日日K未定稿(close=盘中实时价、high/low只到当前)，盘中结算会提前触发
+        // 动态离场(overnight_exit/破均线/量价背离)。守卫后交 useIntradayMonitor 用分钟线判；
+        // 15:00 后 beforeClose=false，守卫自然失效，完整日K兜底照常(覆盖用户没开页面场景)。
+        const tPlus1Guard = shouldDeferSettleUntilClose({
+          buyDate: rec.trade.buyDate,
+          todayStr,
+          nowMins: now.getHours() * 60 + now.getMinutes(),
+          isTodayWeekday: isWeekday(now),
+          refDates,
+        });
+        if (beforeClose && (ordinaryIntradayDay || overnightRecordDay || tPlus1Guard.defer)) {
           result.skippedIntraday++;
           continue;
         }
