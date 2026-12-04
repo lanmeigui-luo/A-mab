@@ -7,7 +7,11 @@
  * 与日K结算的差异（透明度优先、保留数据真实性）：
  *  - 同根 bar 双边歧义（止损与某目标落在同一根 1min bar）→ 返回 null，不平仓，
  *    交由日K结算（simulateTrade）兜底，不强行判定，避免伪造成交顺序。
- *  - 命中即按「触发阈值价」平仓（stop/target1/target2），与日K引擎口径一致；
+ *  - 【2026-12-04 实盘摩擦成本修复】开盘跳空：09:30 首根 bar 的 open 已越过阈值时，
+ *    按 open 成交（reason=target1_gap/target2_gap/stop_gap），与日K simulateTrade 口径完全一致；
+ *    不再死板按阈值价成交（实盘：石头科技目标146.11但开盘≥147.81少算利润；
+ *    天圣制药止损8.03但开盘≤7.50却按8.03成交凭空捏造更好止损价）。
+ *  - 开盘未跳空才逐分钟找 high/low 触阈值，按阈值价成交（限价单盘中可成交）；
  *    holdDays 用自然日近似（无交易日历），daily-K 结算不会再改已平仓记录，属已知的轻量近似。
  *  - 成交即洗白：盘中 1min 判定成功意味着交易链路清晰，旧记录的 excludedFromStats /
  *    invalidReason / v1-legacy / ambiguous_* 等历史脏标签全部清除。
@@ -39,16 +43,35 @@ export interface IntradayTrigger {
 /**
  * 评估一批分钟 bar 是否触发盘中平仓。
  *  - 空计划（止损/目标全空）→ null（无可判定条件）。
- *  - 同根 bar 双边歧义 → disambiguateIntraday 返回 unresolved → null（交由日K兜底）。
+ *  - 【开盘跳空优先】若提供 openBar（当日09:30首根）且其 open 已越过阈值 → 按 open 成交、
+ *    reason=*_gap，与日K simulateTrade ①分支口径完全一致（stop→target2→target1 优先级）。
+ *    必须显式传 openBar：调用方用增量 newBars 判触发，第二轮起 newBars 不含09:30首根，
+ *    只有从 dayBars 取首根才能保证跳空永不被漏判。
+ *  - 开盘未跳空 → disambiguateIntraday 逐分钟判定；同根双边歧义 → null（交日K兜底）。
  *  - 否则返回最早触发（优先级 止损→目标二→目标一）。
  */
 export function evaluateIntradayTrigger(
   bars: MinuteBar[],
   plan: IntradayPlan,
+  openBar?: MinuteBar | null,
 ): IntradayTrigger | null {
   if (!bars.length) return null;
   if (plan.stop == null && plan.target1 == null && plan.target2 == null) return null;
 
+  // ① 开盘跳空（时间上最早发生）：与日K simulateTrade ① 完全同口径——stop→t2→t1，按 open 成交。
+  if (openBar && Number.isFinite(openBar.open) && openBar.open > 0) {
+    const gap: { reason: SellReason; price: number } | null =
+      plan.stop != null && openBar.open <= plan.stop
+        ? { reason: 'stop_gap', price: openBar.open }
+        : plan.target2 != null && openBar.open >= plan.target2
+          ? { reason: 'target2_gap', price: openBar.open }
+          : plan.target1 != null && openBar.open >= plan.target1
+            ? { reason: 'target1_gap', price: openBar.open }
+            : null;
+    if (gap) return { reason: gap.reason, sellPrice: gap.price, barDate: openBar.date };
+  }
+
+  // ② 开盘未跳空：逐分钟找首次触阈值（限价单可在阈值价成交）
   const res = disambiguateIntraday({
     bars,
     stop: plan.stop,

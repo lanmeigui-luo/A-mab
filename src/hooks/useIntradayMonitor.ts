@@ -288,8 +288,17 @@ async function processCode(
     if (!canSellToday(r, today)) continue;
 
     // ① 止损/止盈触发（用 newBars 只判增量，避免重复判历史 bar）
+    // 【2026-12-04 跳空修复】开盘跳空判定必须用【当日09:30首根】（从 dayBars 取），
+    // 不能用 newBars 首根——第二轮起 newBars 只含新增 bar，已不含 09:30，会漏判跳空。
+    const openBar = dayBars.find((b) => {
+      const m = b.date.match(/(?:[T ])(\d{2}):(\d{2})/);
+      if (!m) return false;
+      const mins = Number(m[1]) * 60 + Number(m[2]);
+      return mins >= 9 * 60 + 30;
+    }) ?? null;
     const trigger = newBars.length > 0
-      ? evaluateIntradayTrigger(newBars, { stop: r.stop, target1: r.target1, target2: r.target2 })
+      ? evaluateIntradayTrigger(
+        newBars, { stop: r.stop, target1: r.target1, target2: r.target2 }, openBar)
       : null;
     if (trigger) {
       // 第三道硬拦截：卖出行日期绝不能等于买入日；trigger.barDate 也要落在 today。

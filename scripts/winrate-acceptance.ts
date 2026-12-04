@@ -18,6 +18,7 @@ import {
 import {
   evaluateOvernightExitAt10, buildIntradayClosePatch,
   evaluateIntradayMaBreakdown, INTRADAY_MA_BREAKDOWN_WHITELIST,
+  evaluateIntradayTrigger,
 } from '../src/lib/intraday-trigger';
 import { computeWinRateStats } from '../src/lib/winrate-stats';
 import {
@@ -3575,6 +3576,81 @@ function runSettleCloseGuardAssertion() {
   }
 }
 
+// ───────── 盘中跳空成交价（2026-12-04 实盘摩擦成本Bug） ─────────
+function runIntradayGapAssertion() {
+  const mb = (date: string, open: number, high: number, low: number, close: number): MinuteBar =>
+    ({ date, open, high, low, close, volume: 100 });
+  section('跳空 J1：高开越目标一 → 按开盘价成交（石头科技实盘）');
+  {
+    // 截图：石头科技 目标价146.11、全天最低147.81（跳空高开），旧实现按146.11少算利润
+    const openBar = mb('2026-12-03 09:30:00', 147.81, 148.2, 147.81, 148);
+    const rest = [mb('2026-12-03 09:31:00', 148, 150, 147.81, 149)];
+    const plan = { stop: 140.82, target1: 146.11, target2: 158.27 };
+    const t = evaluateIntradayTrigger(rest, plan, openBar);
+    check(t != null && t.reason === 'target1_gap' && t.sellPrice === 147.81,
+      `开盘147.81≥目标146.11 → target1_gap按147.81成交（实际 ${JSON.stringify(t)}）`);
+    check(t != null && t.barDate === '2026-12-03 09:30:00', '触发时刻取开盘bar');
+  }
+
+  section('跳空 J2：低开越止损 → 按开盘价成交（天圣制药实盘）');
+  {
+    // 截图：天圣制药 止损8.03、全天最高7.50（跳空低开），旧实现按8.03凭空捏造更好止损价
+    const openBar = mb('2026-12-02 09:30:00', 7.50, 7.50, 7.37, 7.40);
+    const rest = [mb('2026-12-02 09:31:00', 7.40, 7.50, 7.30, 7.35)];
+    const plan = { stop: 8.03, target1: 9.45, target2: 10.70 };
+    const t = evaluateIntradayTrigger(rest, plan, openBar);
+    check(t != null && t.reason === 'stop_gap' && t.sellPrice === 7.50,
+      `开盘7.50≤止损8.03 → stop_gap按7.50成交（实际 ${JSON.stringify(t)}）`);
+  }
+
+  section('跳空 J3：目标二跳空 + 优先级（stop→t2→t1 与日K一致）');
+  {
+    const plan = { stop: 8.0, target1: 9.0, target2: 10.0 };
+    const t2 = evaluateIntradayTrigger(
+      [mb('2026-12-02 09:31:00', 10.5, 10.6, 10.4, 10.5)], plan,
+      mb('2026-12-02 09:30:00', 10.2, 10.3, 10.1, 10.2));
+    check(t2?.reason === 'target2_gap' && t2.sellPrice === 10.2, '开盘10.2≥t2 → target2_gap按10.2');
+    // 同一根开盘既≤stop又≥t1（异常计划）→ stop 优先（与 sim ①一致）
+    const both = evaluateIntradayTrigger(
+      [mb('2026-12-02 09:31:00', 8, 12, 8, 10)], { stop: 9, target1: 7, target2: null },
+      mb('2026-12-02 09:30:00', 8, 12, 8, 10));
+    check(both?.reason === 'stop_gap' && both.sellPrice === 8, 'stop 优先级高于 target1（与日K一致）');
+  }
+
+  section('跳空 J4：开盘未跳空 → 逐分钟按阈值价成交（零回归）');
+  {
+    const openBar = mb('2026-12-03 09:30:00', 143, 143.5, 142.8, 143.2);
+    const bars = [openBar, mb('2026-12-03 09:31:00', 143.2, 147, 143, 146.5)];
+    const plan = { stop: 140.82, target1: 146.11, target2: 158.27 };
+    const t = evaluateIntradayTrigger(bars, plan, openBar);
+    check(t != null && t.reason === 'target1' && t.sellPrice === 146.11,
+      '未跳空盘中触目标 → 按阈值价146.11成交（限价单可成交）');
+    // 不传 openBar → 完全走旧逻辑（老调用零回归）
+    const legacy = evaluateIntradayTrigger(bars, plan);
+    check(legacy != null && legacy.reason === 'target1' && legacy.sellPrice === 146.11,
+      '不传 openBar → 旧行为零回归');
+    // 同根双边歧义仍交日K兜底
+    const ambiguous = evaluateIntradayTrigger(
+      [mb('2026-12-03 09:31:00', 143, 147, 140, 146)], { stop: 141, target1: 146, target2: null },
+      mb('2026-12-03 09:30:00', 143, 143, 143, 143));
+    check(ambiguous === null, '同根bar双边触及仍 unresolved → null（交日K兜底）');
+  }
+
+  section('跳空 J5：接线——增量bars + dayBars首根 + UI文案');
+  {
+    const mon = fs.readFileSync('src/hooks/useIntradayMonitor.ts', 'utf8');
+    check(mon.includes('const openBar = dayBars.find('), '从 dayBars（当日全量）取09:30首根');
+    check(mon.includes('evaluateIntradayTrigger(\n        newBars') && mon.includes('openBar)'),
+      '增量newBars与openBar同时传入（第二轮不漏判跳空）');
+    const labels = fs.readFileSync('src/domain/winrate.ts', 'utf8');
+    check(labels.includes("target1_gap: '跳空触目标一'") && labels.includes("stop_gap: '跳空止损'"),
+      'gap原因有UI文案（交易明细可显示）');
+    const sim = fs.readFileSync('src/lib/winrate-sim.ts', 'utf8');
+    check(sim.includes("sellReason = 'target1_gap'") && sim.includes("sellReason = 'stop_gap'"),
+      '盘中与日K使用同一组 *_gap 原因枚举');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -4162,6 +4238,7 @@ async function main() {
   runWatchAddedPriceAssertion();
   runWatchTableAlignmentAssertion();
   runSettleCloseGuardAssertion();
+  runIntradayGapAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();
