@@ -23,9 +23,33 @@ export interface MatchedTradeMarker {
   price: number;
 }
 
-/** 日期匹配口径：K线 date 支持 'YYYY-MM-DD' 或带时间前缀，按前10位比较 */
+/**
+ * 日期归一化 → 'YYYY-MM-DD'（2026-12-07 实盘 Bug 修复）。
+ *
+ * 根因：`/api/minute` 返回的 date 是腾讯原始格式 **'20261207'（8位纯数字，无横杠）**，
+ * 而 TradeRecord.buyDate/sellDate 是 '2026-12-07'。旧 sameDate 用 slice(0,10)，
+ * '20261207'.slice(0,10)==='20261207' 与 '2026-12-07' 永不相等 → 分时 B/S 全部失效。
+ *
+ * 支持格式：'2026-12-07' / '20261207' / '2026-12-07 15:00:00' / '2026-12-07T15:00:00'
+ *          / '20261207150000' / '2026/12/07'；无法解析返回原字符串（保守，不擅自截断）。
+ */
+export function normalizeDateKey(value: string | null | undefined): string {
+  if (!value) return '';
+  const s = String(value).trim();
+  // 优先匹配带分隔符的日期（含带时分秒/T 的形式）：YYYY-MM-DD 或 YYYY/MM/DD
+  const sep = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ].*)?$/);
+  if (sep) return `${sep[1]}-${sep[2].padStart(2, '0')}-${sep[3].padStart(2, '0')}`;
+  // 纯数字：YYYYMMDD（8位）或 YYYYMMDDHHmmss（14位）
+  const digits = s.match(/^(\d{4})(\d{2})(\d{2})(?:\d{6})?$/);
+  if (digits) return `${digits[1]}-${digits[2]}-${digits[3]}`;
+  return s; // 无法识别：原样返回，不误判
+}
+
+/** 日期匹配口径：两边都归一化到 YYYY-MM-DD 后比较 */
 function sameDate(a: string, b: string): boolean {
-  return a.slice(0, 10) === b.slice(0, 10);
+  const na = normalizeDateKey(a);
+  const nb = normalizeDateKey(b);
+  return na.length > 0 && na === nb;
 }
 
 /**

@@ -121,7 +121,7 @@ import {
   shouldDeferBuySettleBeforeClose,
 } from '../src/lib/settle-guards';
 import {
-  matchTradeMarkers, matchIntradayTradeMarkers, tradeMarkerTooltip,
+  matchTradeMarkers, matchIntradayTradeMarkers, tradeMarkerTooltip, normalizeDateKey,
 } from '../src/lib/trade-markers';
 
 // ───────── 断言工具 ─────────
@@ -3916,6 +3916,60 @@ function runIntradayMarkersAssertion() {
   }
 }
 
+// ───────── 分时B/S失效修复：date格式归一化（2026-12-07 实测Bug） ─────────
+function runIntradayDateNormalizeAssertion() {
+  section('分时修复 DN1：日期归一化支持各种格式');
+  {
+    check(normalizeDateKey('2026-12-07') === '2026-12-07', '标准 YYYY-MM-DD');
+    check(normalizeDateKey('20261207') === '2026-12-07',
+      '【实测根因】/api/minute 返回 8位纯数字 20261207 → 归一化为 2026-12-07');
+    check(normalizeDateKey('2026-12-07 15:00:00') === '2026-12-07',
+      '【用户强断言】带时分秒 → 归一化');
+    check(normalizeDateKey('2026-12-07T15:00:00') === '2026-12-07', 'ISO T 分隔 → 归一化');
+    check(normalizeDateKey('20261207150000') === '2026-12-07', '14位纯数字 → 归一化');
+    check(normalizeDateKey('2026/12/07') === '2026-12-07', '斜杠分隔 → 归一化');
+    check(normalizeDateKey(null) === '' && normalizeDateKey('') === '', '空值 → 空串');
+  }
+
+  section('分时修复 DN2：用户强断言用例——intradayDate带时分秒必须匹配');
+  {
+    const trade = { buyDate: '2026-12-07', buyPrice: 18.02, sellDate: '2026-12-07', sellPrice: 19.5 };
+    const t = matchIntradayTradeMarkers('2026-12-07 15:00:00', trade);
+    check(t.length === 2 && t[0].kind === 'buy' && t[1].kind === 'sell',
+      `带时分秒的intradayDate + 纯日期buyDate → 两点都匹配（实际 ${JSON.stringify(t)}）`);
+  }
+
+  section('分时修复 DN3：实测接口格式 20261207 必须匹配');
+  {
+    const trade = { buyDate: '2026-12-07', buyPrice: 18.02 };
+    const t = matchIntradayTradeMarkers('20261207', trade);
+    check(t.length === 1 && t[0].kind === 'buy' && t[0].price === 18.02,
+      `接口真实格式 20261207 + buyDate 2026-12-07 → B 标记（实际 ${JSON.stringify(t)}）`);
+    const sellOnly = matchIntradayTradeMarkers('20261207', { sellDate: '2026-12-07', sellPrice: 19.5 });
+    check(sellOnly.length === 1 && sellOnly[0].kind === 'sell', '同理 S 标记');
+    // 真实场景：四川长虹记录日12-04、买入日12-07，分时date=20261207
+    const sichuan = matchIntradayTradeMarkers('20261207', {
+      buyDate: '2026-12-07', buyPrice: 10.5, sellDate: null, sellPrice: null,
+    });
+    check(sichuan.length === 1 && sichuan[0].kind === 'buy', '四川长虹场景：今天买入 → 分时画 B');
+  }
+
+  section('分时修复 DN4：接口格式来源与渲染链路完整');
+  {
+    const tencent = fs.readFileSync('server/sources/tencent.mjs', 'utf8');
+    check(tencent.includes('date: String(r[0])') || tencent.includes('date: node?.data?.date'),
+      '确认服务端 date 来自腾讯原始 8位格式（未转 YYYY-MM-DD）');
+    const mm = fs.readFileSync('src/lib/trade-markers.ts', 'utf8');
+    check(mm.includes('export function normalizeDateKey'), '归一化函数已导出');
+    check(mm.includes('function sameDate(a: string, b: string): boolean {\n  const na = normalizeDateKey(a)'),
+      'sameDate 使用归一化后的两边比对');
+    const chart = fs.readFileSync('src/components/KlineChart.tsx', 'utf8');
+    check(chart.includes('matchIntradayTradeMarkers(intradayDate, tradeMarkers)') &&
+      chart.includes('view.isIntraday && view.markers.map'),
+      '分时渲染链路：匹配→赋值→绘制 完整');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -4508,6 +4562,7 @@ async function main() {
   runBuySideGuardAssertion();
   runTradeMarkersAssertion();
   runIntradayMarkersAssertion();
+  runIntradayDateNormalizeAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();
