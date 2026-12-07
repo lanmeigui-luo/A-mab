@@ -7,7 +7,9 @@ import type { MaSeries } from '@/lib/indicators';
 import { fmtNum, fmtVolume } from '@/lib/format';
 import { formatStatsLine } from '@/lib/kline-stats-line';
 import { resolveChartPlan } from '@/lib/plan-overlay';
-import { matchTradeMarkers, tradeMarkerTooltip, type TradeMarkerInput } from '@/lib/trade-markers';
+import {
+  matchTradeMarkers, matchIntradayTradeMarkers, tradeMarkerTooltip, type TradeMarkerInput,
+} from '@/lib/trade-markers';
 
 export type SubIndicator = 'vol' | 'macd' | 'kdj' | 'rsi';
 
@@ -39,6 +41,8 @@ interface Props {
   signals?: StrategyHit[];
   /** 交易明细点开时的实际买卖点（B/S 标记）；普通入口不传则不画 */
   tradeMarkers?: TradeMarkerInput | null;
+  /** 分时图日期（来自 MinuteResponse.date）；用于匹配分时 B/S 标记 */
+  intradayDate?: string | null;
   /** 头部正在显示的现价与涨跌幅；分时底部统计必须与之同源 */
   headerPrice?: number | null;
   headerChangePct?: number | null;
@@ -108,7 +112,7 @@ const TRADE_MARKER_COLORS = {
 /** 分时均价线配色 */
 const AVG_COLOR = '#f59e0b';
 
-export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp, prevClose = null, showMa = true, showBoll = false, sub = 'vol', plan = null, overridePlan = null, showPlan = false, signals = [], headerChangePct = null, tradeMarkers = null }: Props) {
+export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp, prevClose = null, showMa = true, showBoll = false, sub = 'vol', plan = null, overridePlan = null, showPlan = false, signals = [], headerChangePct = null, tradeMarkers = null, intradayDate = null }: Props) {
   const [hover, setHover] = useState<number | null>(null);
   const [sigOpen, setSigOpen] = useState(false);
   // 仅开关打开时才让 plan 参与渲染与 y 轴；关闭时等价于没有 plan。
@@ -167,6 +171,12 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
           hi = Math.max(hi, p);
           lo = Math.min(lo, p);
         }
+      }
+      // 【2026-12-07】分时 B/S：当日成交价纳入纵轴范围，避免水平线画到画布外
+      const intradayMarkers = matchIntradayTradeMarkers(intradayDate, tradeMarkers);
+      for (const m of intradayMarkers) {
+        hi = Math.max(hi, m.price);
+        lo = Math.min(lo, m.price);
       }
       const pad = (hi - lo) * 0.06 || hi * 0.01 || 1;
       hi += pad;
@@ -288,10 +298,16 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
         subTop,
         subBottom,
         planLines,
-        markers: [] as {
-          kind: 'buy' | 'sell'; x: number; priceY: number; iconY: number;
-          color: string; label: string; tooltip: string;
-        }[],
+        // 分时 B/S：价格水平线 y 坐标 + 右侧标签（trade 里无分钟时点，无法对齐到某分钟）
+        markers: intradayMarkers.map((m) => ({
+          kind: m.kind,
+          x: W - PAD_R - 12,
+          priceY: y(m.price),
+          iconY: y(m.price),
+          color: m.kind === 'buy' ? TRADE_MARKER_COLORS.buy : TRADE_MARKER_COLORS.sell,
+          label: m.kind === 'buy' ? 'B' : 'S',
+          tooltip: m.tooltip,
+        })),
         stats,
         lastX,
         intraday,
@@ -618,7 +634,21 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
           </g>
         ))}
 
-        {/* —— 实际成交买卖点 B/S（交易明细点开时）—— */}
+        {/* —— 分时 B/S：当日成交价水平虚线 + 右侧标签（trade 无分钟时点，无法对齐到某分钟）—— */}
+        {view.isIntraday && view.markers.map((m, i) => (
+          <g key={'itm' + i}>
+            <title>{m.tooltip}</title>
+            <line x1={PAD_L} y1={m.priceY} x2={W - PAD_R - 20} y2={m.priceY}
+              stroke={m.color} strokeWidth="1.4" strokeDasharray="7 4" opacity="0.95" />
+            <circle cx={m.x} cy={m.iconY} r="9" fill={m.color} style={{ cursor: 'help' }} />
+            <text x={m.x} y={m.iconY + 3.6} fontSize="11" fill="#ffffff"
+              textAnchor="middle" fontWeight="700" style={{ pointerEvents: 'none' }}>
+              {m.label}
+            </text>
+          </g>
+        ))}
+
+        {/* —— 实际成交买卖点 B/S（交易明细点开时，日K）—— */}
         {!view.isIntraday && view.markers.map((m, i) => (
           <g key={'tm' + i}>
             <title>{m.tooltip}</title>
@@ -664,6 +694,13 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
             <i style={{ background: AVG_COLOR }} /> 均价
           </span>
           <span>价格/均价线由前端基于分时序列绘制；昨收虚线为当日基准</span>
+          {view.markers.length > 0 && (
+            <span>
+              <i style={{ background: TRADE_MARKER_COLORS.buy }} /> 实际买入B
+              <i style={{ background: TRADE_MARKER_COLORS.sell }} /> 实际卖出S
+              <em style={{ fontStyle: 'normal', opacity: 0.7 }}>（当日成交价水平线，无分钟时点）</em>
+            </span>
+          )}
         </div>
       )}
       {!view.isIntraday && (

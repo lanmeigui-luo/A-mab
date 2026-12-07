@@ -56,3 +56,40 @@ export function matchTradeMarkers(
 export function tradeMarkerTooltip(m: MatchedTradeMarker): string {
   return `${m.kind === 'buy' ? '买入' : '卖出'} ${m.date} · ¥${m.price.toFixed(2)}`;
 }
+
+export interface IntradayTradeMarker {
+  kind: 'buy' | 'sell';
+  date: string;
+  price: number;
+  tooltip: string;
+}
+
+/**
+ * 分时图买卖标记：按【分时图日期】与记录的 buyDate/sellDate 匹配。
+ *
+ * 2026-12-07 评估：TradeRecord 只有 buyDate/sellDate（YYYY-MM-DD），没有精确到分钟的
+ * buyTime/sellTime；MinuteRow.time 只有 HHMM 且分时数据只拉当天。因此无法把成交点
+ * 对齐到某一分钟，改为「贯穿全天的价格水平虚线 + 右侧 B/S 标签」（用户授权方案）。
+ *
+ * - intradayDate 来自 MinuteResponse.date（分时接口自带日期字段）；
+ * - 只有日期匹配的一侧才画；都不匹配返回空数组；
+ * - 价格非法/缺失跳过，不报错。
+ */
+export function matchIntradayTradeMarkers(
+  intradayDate: string | null | undefined,
+  trade: TradeMarkerInput | null | undefined,
+): IntradayTradeMarker[] {
+  if (!intradayDate || !trade) return [];
+  const out: IntradayTradeMarker[] = [];
+  const add = (kind: 'buy' | 'sell', date: string | null | undefined, price: number | null | undefined) => {
+    if (!date || sameDate(date, intradayDate) === false) return;
+    if (price == null || !Number.isFinite(price) || price <= 0) return;
+    out.push({
+      kind, date, price,
+      tooltip: `${kind === 'buy' ? '买入' : '卖出'} ${date} · ¥${price.toFixed(2)}（当日成交价，无分钟时点）`,
+    });
+  };
+  add('buy', trade.buyDate, trade.buyPrice);
+  add('sell', trade.sellDate, trade.sellPrice);
+  return out;
+}

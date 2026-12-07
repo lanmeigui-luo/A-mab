@@ -120,7 +120,9 @@ import {
   shouldDeferSettleUntilClose, nextTradingDayAfter, SETTLE_CLOSE_MINS,
   shouldDeferBuySettleBeforeClose,
 } from '../src/lib/settle-guards';
-import { matchTradeMarkers, tradeMarkerTooltip } from '../src/lib/trade-markers';
+import {
+  matchTradeMarkers, matchIntradayTradeMarkers, tradeMarkerTooltip,
+} from '../src/lib/trade-markers';
 
 // ───────── 断言工具 ─────────
 let passed = 0;
@@ -3870,6 +3872,50 @@ function runTradeMarkersAssertion() {
   }
 }
 
+// ───────── 分时图 B/S 标记（2026-12-07） ─────────
+function runIntradayMarkersAssertion() {
+  section('分时标记 IM1：按分时日期匹配买卖点（无分钟时点 → 价格水平线）');
+  {
+    const trade = { buyDate: '2026-12-07', buyPrice: 18.02, sellDate: '2026-12-07', sellPrice: 19.5 };
+    const both = matchIntradayTradeMarkers('2026-12-07', trade);
+    check(both.length === 2 && both[0].kind === 'buy' && both[0].price === 18.02 &&
+      both[1].kind === 'sell' && both[1].price === 19.5,
+      `分时日=买卖日 → 两点都画（实际 ${JSON.stringify(both)}）`);
+    check(both[0].tooltip.includes('无分钟时点'), 'tooltip 诚实标注无分钟时点');
+    const buyOnly = matchIntradayTradeMarkers('2026-12-07', { buyDate: '2026-12-07', buyPrice: 18.02 });
+    check(buyOnly.length === 1 && buyOnly[0].kind === 'buy', '持仓中只画 B');
+  }
+
+  section('分时标记 IM2：日期不匹配 / 缺值 → 不画');
+  {
+    const trade = { buyDate: '2026-12-04', buyPrice: 18.02, sellDate: '2026-12-08', sellPrice: 19.5 };
+    check(matchIntradayTradeMarkers('2026-12-07', trade).length === 0,
+      '分时日与买卖日都不等 → 不画');
+    check(matchIntradayTradeMarkers('2026-12-04', trade).length === 1,
+      '只匹配买入日 → 只画 B');
+    check(matchIntradayTradeMarkers(null, trade).length === 0, '无分时日期 → 不画');
+    check(matchIntradayTradeMarkers('2026-12-07', null).length === 0, '无 trade → 不画');
+    check(matchIntradayTradeMarkers('2026-12-07', { buyDate: '2026-12-07', buyPrice: 0 }).length === 0,
+      '价格非法 → 跳过');
+  }
+
+  section('分时标记 IM3：接线与日K标记互不干扰');
+  {
+    const detail = fs.readFileSync('src/components/StockDetail.tsx', 'utf8');
+    check(detail.includes('intradayDate={isIntraday ? (minute.data?.date ?? null) : null}'),
+      'StockDetail 从 MinuteResponse.date 传分时日期');
+    const chart = fs.readFileSync('src/components/KlineChart.tsx', 'utf8');
+    check(chart.includes('matchIntradayTradeMarkers(intradayDate, tradeMarkers)'),
+      'KlineChart 分时 view 用纯函数匹配');
+    check(chart.includes('view.isIntraday && view.markers.map'), '分时 marker 独立渲染段');
+    check(chart.includes('strokeDasharray="7 4"'), '分时画水平虚线（无分钟时点）');
+    check(chart.includes('!view.isIntraday && view.markers.map'), '日K marker 渲染段保留（不受影响）');
+    const mm = fs.readFileSync('src/lib/trade-markers.ts', 'utf8');
+    check(mm.includes('export function matchIntradayTradeMarkers') &&
+      mm.includes('export function matchTradeMarkers'), '分时与日K匹配函数并存');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -4461,6 +4507,7 @@ async function main() {
   runStainedTradeAssertion();
   runBuySideGuardAssertion();
   runTradeMarkersAssertion();
+  runIntradayMarkersAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();
