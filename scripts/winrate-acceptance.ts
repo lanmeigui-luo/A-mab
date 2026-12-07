@@ -120,6 +120,7 @@ import {
   shouldDeferSettleUntilClose, nextTradingDayAfter, SETTLE_CLOSE_MINS,
   shouldDeferBuySettleBeforeClose,
 } from '../src/lib/settle-guards';
+import { matchTradeMarkers, tradeMarkerTooltip } from '../src/lib/trade-markers';
 
 // ───────── 断言工具 ─────────
 let passed = 0;
@@ -3802,6 +3803,73 @@ function runBuySideGuardAssertion() {
   }
 }
 
+// ───────── 交易标记 B/S（2026-12-07） ─────────
+function runTradeMarkersAssertion() {
+  const rows = [
+    { date: '2026-12-04' }, { date: '2026-12-05' },
+    { date: '2026-12-07' }, { date: '2026-12-08' },
+  ];
+  section('标记 M1：买卖日期匹配到 K 线索引');
+  {
+    const both = matchTradeMarkers(rows, {
+      buyDate: '2026-12-07', buyPrice: 18.02,
+      sellDate: '2026-12-08', sellPrice: 19.5,
+    });
+    check(both.length === 2 && both[0].kind === 'buy' && both[0].index === 2 &&
+      both[1].kind === 'sell' && both[1].index === 3,
+      `买卖两点匹配(索引2/3)（实际 ${JSON.stringify(both)}）`);
+    check(both[0].price === 18.02 && both[1].price === 19.5, '价格原样带入');
+  }
+
+  section('标记 M2：边界——持仓只画B / 日期缺失跳过 / 空值');
+  {
+    const buyOnly = matchTradeMarkers(rows, { buyDate: '2026-12-07', buyPrice: 18.02 });
+    check(buyOnly.length === 1 && buyOnly[0].kind === 'buy', '只有买入 → 只返回 B');
+    const missing = matchTradeMarkers(rows, {
+      buyDate: '2026-11-30', buyPrice: 17, // 不在 K 线里（停牌）
+      sellDate: '2026-12-08 09:35:00', sellPrice: 19.5, // 带时间也匹配
+    });
+    check(missing.length === 1 && missing[0].kind === 'sell' && missing[0].index === 3,
+      '买入日找不到 → 跳过不报错；带时间戳的卖出日仍匹配');
+    check(matchTradeMarkers(rows, null).length === 0, 'null → 空数组');
+    check(matchTradeMarkers(rows, { buyDate: '2026-12-07', buyPrice: 0 }).length === 0,
+      '非法价(0) → 跳过');
+    const sameBar = matchTradeMarkers(rows, {
+      buyDate: '2026-12-07', buyPrice: 18.02, sellDate: '2026-12-07', sellPrice: 19.5,
+    });
+    check(sameBar.length === 2, '买卖同根K → 两点都保留（渲染层分上下）');
+    const tip = tradeMarkerTooltip({ kind: 'buy', index: 2, date: '2026-12-07', price: 18.02 });
+    check(tip.includes('买入') && tip.includes('18.02') && tip.includes('2026-12-07'),
+      `tooltip 含日期与价格（${tip}）`);
+  }
+
+  section('标记 M3：传参链路全通（每一层包装都不能漏）');
+  {
+    const modal = fs.readFileSync('src/components/WinRateTradeDetailModal.tsx', 'utf8');
+    check(modal.includes('buyDate: record.trade.buyDate') && modal.includes('sellPrice: record.trade.sellPrice'),
+      'Modal 点击时传四个买卖字段');
+    const screen = fs.readFileSync('src/components/WinRateScreen.tsx', 'utf8');
+    check((screen.match(/tradeMarkers\?:/g) ?? []).length >= 2,
+      'WinRateScreen 两处 Props 类型都扩参');
+    const app = fs.readFileSync('src/App.tsx', 'utf8');
+    check(app.includes('tradeMarkers?: TradeMarkers | null') && app.includes('tradeMarkers: tradeMarkers ?? null'),
+      'App detail state + openDetail 存买卖点');
+    check(app.includes('overrideStrategyName, tradeMarkers)') ,
+      'App 匿名包装层同步扩参（血泪点：不能漏）');
+    check(app.includes('tradeMarkers={detail.tradeMarkers}'), 'App → StockDetail 传参');
+    check(app.includes('tradeMarkers: null } : d)'), '翻页时清空买卖点（防串记录）');
+    const detail = fs.readFileSync('src/components/StockDetail.tsx', 'utf8');
+    check(detail.includes('tradeMarkers = null') && detail.includes('tradeMarkers={tradeMarkers}'),
+      'StockDetail 接收并传给 KlineChart');
+    const chart = fs.readFileSync('src/components/KlineChart.tsx', 'utf8');
+    check(chart.includes('matchTradeMarkers(rows, tradeMarkers)'), 'KlineChart 用纯函数匹配标记');
+    check(chart.includes('y1={m.priceY}'), 'KlineChart 画成交价短横线');
+    check(chart.includes("<title>{m.tooltip}</title>"), 'B/S 有原生 tooltip');
+    check(chart.includes("m.kind === 'buy' ? TRADE_MARKER_COLORS.buy : TRADE_MARKER_COLORS.sell"),
+      'B/S 用独立配色（不与均线/战法线混淆）');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -4392,6 +4460,7 @@ async function main() {
   runIntradayGapAssertion();
   runStainedTradeAssertion();
   runBuySideGuardAssertion();
+  runTradeMarkersAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();
@@ -4556,8 +4625,8 @@ function runPlanOverlayAssertion() {
     // 若只接 3 个参数会吞掉 overridePlan/overrideStrategyName，导致整条链断开。
     const winrateBlock = appSrc.slice(appSrc.indexOf('<WinRateScreen'), appSrc.indexOf('</WinRateScreen>') >= 0 ? appSrc.indexOf('</WinRateScreen>') : appSrc.indexOf('<WinRateScreen') + 1200);
     check(winrateBlock.includes('overridePlan?: TradePlan | null'), 'App 的 onOpenKline 包装层声明了 overridePlan 形参');
-    check(/openDetail\(fullCode, name, nextNav, overridePlan, overrideStrategyName\)/.test(winrateBlock),
-          'App 的 onOpenKline 包装层把 override 两参透传给 openDetail');
+    check(/openDetail\(fullCode, name, nextNav, overridePlan, overrideStrategyName, tradeMarkers\)/.test(winrateBlock),
+          'App 的 onOpenKline 包装层把 override 两参+交易标记透传给 openDetail');
     check(/overridePlan\?:[^)]*overrideStrategyName/.test(appSrc.match(/const openDetail = \([\s\S]*?\) => \{/)?.[0] ?? ''),
           'openDetail 函数接收 overridePlan 与 overrideStrategyName');
     check(appSrc.includes('overridePlan: overridePlan ?? null'), 'openDetail 把 override 存进 detail state');

@@ -88,7 +88,7 @@ function WinRateScreenInner({
 }: {
   nav?: NavContext | null;
   onNavChange?: (nav: NavContext | null) => void;
-  onOpenKline?: (fullCode: string, name: string, nav?: NavContext | null, overridePlan?: TradePlan | null, overrideStrategyName?: string | null) => void;
+  onOpenKline?: (fullCode: string, name: string, nav?: NavContext | null, overridePlan?: TradePlan | null, overrideStrategyName?: string | null, tradeMarkers?: { buyDate?: string | null; buyPrice?: number | null; sellDate?: string | null; sellPrice?: number | null } | null) => void;
   onCloseKline?: () => void;
   onNavigate?: (delta: number) => void;
   onBackfillAll?: (onProgress?: (date: string, done: number, total: number) => void) => Promise<{ days: number; added: number; settle?: { settled: number } }>;
@@ -482,7 +482,7 @@ export function WinRateScreen({
 }: {
   nav?: NavContext | null;
   onNavChange?: (nav: NavContext | null) => void;
-  onOpenKline?: (fullCode: string, name: string, nav?: NavContext | null, overridePlan?: TradePlan | null, overrideStrategyName?: string | null) => void;
+  onOpenKline?: (fullCode: string, name: string, nav?: NavContext | null, overridePlan?: TradePlan | null, overrideStrategyName?: string | null, tradeMarkers?: { buyDate?: string | null; buyPrice?: number | null; sellDate?: string | null; sellPrice?: number | null } | null) => void;
   onCloseKline?: () => void;
   onNavigate?: (delta: number) => void;
   onBackfillAll?: (onProgress?: (date: string, done: number, total: number) => void) => Promise<{ days: number; added: number; settle?: { settled: number } }>;

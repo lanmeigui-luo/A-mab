@@ -22,6 +22,7 @@ import { marketApi } from '@/services/market';
 import { INDEX_DEFS } from '@/domain/types';
 import type { BoardType } from '@/domain/board';
 import type { ScreenResponse, StrategyDef } from '@/domain/strategy';
+import type { TradeMarkers } from '@/lib/trade-markers';
 
 const INDEX_CODES = INDEX_DEFS.map((d) => d.code);
 
@@ -90,6 +91,8 @@ export default function App() {
     /** 从交易明细点开时的历史计划/战法名；自选股等普通入口为 null */
     overridePlan?: TradePlan | null;
     overrideStrategyName?: string | null;
+    /** 【2026-12-07】实际买卖点，供 K 线画 B/S 标记；普通入口为 null */
+    tradeMarkers?: TradeMarkers | null;
   } | null>(null);
   const navigate = (delta: number) => {
     setNav((prev) => {
@@ -99,7 +102,7 @@ export default function App() {
       const item = currentItem(next);
       // K 线面板开着时同步切到同一条；未开时只推进 nav，弹窗由派生自动跟随。
       // 翻页时清空历史计划：nav item 不带 plan，继续沿用上一条的 override 会显示错误记录战法。
-      if (item) setDetail((d) => (d ? { fullCode: item.fullCode, name: item.name, overridePlan: null, overrideStrategyName: null } : d));
+      if (item) setDetail((d) => (d ? { fullCode: item.fullCode, name: item.name, overridePlan: null, overrideStrategyName: null, tradeMarkers: null } : d));
       return next;
     });
   };
@@ -111,9 +114,15 @@ export default function App() {
     nextNav?: NavContext | null,
     overridePlan?: TradePlan | null,
     overrideStrategyName?: string | null,
+    tradeMarkers?: TradeMarkers | null,
   ) => {
     setNav(nextNav ?? null);
-    setDetail({ fullCode, name, overridePlan: overridePlan ?? null, overrideStrategyName: overrideStrategyName ?? null });
+    setDetail({
+      fullCode, name,
+      overridePlan: overridePlan ?? null,
+      overrideStrategyName: overrideStrategyName ?? null,
+      tradeMarkers: tradeMarkers ?? null,
+    });
   };
 
   const watchQuotes = usePolling(
@@ -289,7 +298,8 @@ export default function App() {
               nextNav?: NavContext | null,
               overridePlan?: TradePlan | null,
               overrideStrategyName?: string | null,
-            ) => openDetail(fullCode, name, nextNav, overridePlan, overrideStrategyName)}
+              tradeMarkers?: TradeMarkers | null,
+            ) => openDetail(fullCode, name, nextNav, overridePlan, overrideStrategyName, tradeMarkers)}
             onCloseKline={() => setDetail(null)}
             onNavigate={navigate}
             onNavChange={setNav}
@@ -321,6 +331,7 @@ export default function App() {
           onClose={() => setDetail(null)}
           overridePlan={detail.overridePlan}
           overrideStrategyName={detail.overrideStrategyName}
+          tradeMarkers={detail.tradeMarkers}
         />
       )}
 

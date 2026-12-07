@@ -184,6 +184,8 @@ export function WinRateTradeDetailModal({
     nav?: NavContext | null,
     overridePlan?: ReturnType<typeof planFromRecord>,
     overrideStrategyName?: string | null,
+    /** 【2026-12-07】实际买卖点，供 K 线画 B/S 标记 */
+    tradeMarkers?: { buyDate?: string | null; buyPrice?: number | null; sellDate?: string | null; sellPrice?: number | null } | null,
   ) => void;
   nav?: NavContext | null;
   onNavigate?: (delta: number) => void;
@@ -336,6 +338,12 @@ export function WinRateTradeDetailModal({
                         nav,
                         planFromRecord(record),
                         record.strategyName,
+                        {
+                          buyDate: record.trade.buyDate,
+                          buyPrice: record.trade.buyPrice,
+                          sellDate: record.trade.sellDate,
+                          sellPrice: record.trade.sellPrice,
+                        },
                       )
                     }
                   >

@@ -11,6 +11,7 @@ function localDateStr(d = new Date()): string {
 }
 import { marketApi, type EvalResponse } from '@/services/market';
 import { KlineChart, type SubIndicator } from '@/components/KlineChart';
+import type { TradeMarkers } from '@/lib/trade-markers';
 import { DeepAnalysis } from '@/components/DeepAnalysis';
 import type { Quote, QuoteResponse, MinuteResponse, KlineResponse } from '@/domain/types';
 import type { useWatchList } from '@/hooks/useWatchList';
@@ -44,6 +45,8 @@ interface Props {
   overridePlan?: TradePlan | null;
   /** 历史记录战法名（如「首板打板」）；与 overridePlan 配套 */
   overrideStrategyName?: string | null;
+  /** 【2026-12-07】实际买卖点，供 K 线画 B/S 标记；普通入口为 null */
+  tradeMarkers?: TradeMarkers | null;
 }
 
 type PeriodKey = 'minute' | 'day' | 'week' | 'month' | 'm5' | 'm15' | 'm30' | 'm60';
@@ -65,7 +68,7 @@ const FQ: { key: 'qfq' | 'hfq' | 'none'; label: string }[] = [
   { key: 'none', label: '不复权' },
 ];
 
-export function StockDetail({ fullCode, name, quote, resp, watchList, onToast, nav, onNavigate, onClose, overridePlan = null, overrideStrategyName = null }: Props) {
+export function StockDetail({ fullCode, name, quote, resp, watchList, onToast, nav, onNavigate, onClose, overridePlan = null, overrideStrategyName = null, tradeMarkers = null }: Props) {
   const [period, setPeriod] = useState<PeriodKey>('minute');
   const [fq, setFq] = useState<'qfq' | 'hfq' | 'none'>('qfq');
   const [showMa, setShowMa] = useState(true);
@@ -440,6 +443,7 @@ export function StockDetail({ fullCode, name, quote, resp, watchList, onToast, n
             overridePlan={overridePlan}
             showPlan={showPlan}
             signals={signals}
+            tradeMarkers={tradeMarkers}
           />
         )}
 

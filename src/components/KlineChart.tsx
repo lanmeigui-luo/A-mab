@@ -7,6 +7,7 @@ import type { MaSeries } from '@/lib/indicators';
 import { fmtNum, fmtVolume } from '@/lib/format';
 import { formatStatsLine } from '@/lib/kline-stats-line';
 import { resolveChartPlan } from '@/lib/plan-overlay';
+import { matchTradeMarkers, tradeMarkerTooltip, type TradeMarkerInput } from '@/lib/trade-markers';
 
 export type SubIndicator = 'vol' | 'macd' | 'kdj' | 'rsi';
 
@@ -36,6 +37,8 @@ interface Props {
   showPlan?: boolean;
   /** 命中战法信号 */
   signals?: StrategyHit[];
+  /** 交易明细点开时的实际买卖点（B/S 标记）；普通入口不传则不画 */
+  tradeMarkers?: TradeMarkerInput | null;
   /** 头部正在显示的现价与涨跌幅；分时底部统计必须与之同源 */
   headerPrice?: number | null;
   headerChangePct?: number | null;
@@ -96,10 +99,16 @@ const PLAN_COLORS = {
   stop: '#2563eb',
   target: '#7c3aed',
 };
+/** 实际成交买卖点配色：买入=蓝绿、卖出=橙红，与均线(金/蓝/紫/青)和战法线(金/蓝/紫)区分 */
+const TRADE_MARKER_COLORS = {
+  buy: '#0891b2',   // 青蓝（B）
+  sell: '#ea580c',  // 橙红（S）
+};
+
 /** 分时均价线配色 */
 const AVG_COLOR = '#f59e0b';
 
-export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp, prevClose = null, showMa = true, showBoll = false, sub = 'vol', plan = null, overridePlan = null, showPlan = false, signals = [], headerChangePct = null }: Props) {
+export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp, prevClose = null, showMa = true, showBoll = false, sub = 'vol', plan = null, overridePlan = null, showPlan = false, signals = [], headerChangePct = null, tradeMarkers = null }: Props) {
   const [hover, setHover] = useState<number | null>(null);
   const [sigOpen, setSigOpen] = useState(false);
   // 仅开关打开时才让 plan 参与渲染与 y 轴；关闭时等价于没有 plan。
@@ -279,6 +288,10 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
         subTop,
         subBottom,
         planLines,
+        markers: [] as {
+          kind: 'buy' | 'sell'; x: number; priceY: number; iconY: number;
+          color: string; label: string; tooltip: string;
+        }[],
         stats,
         lastX,
         intraday,
@@ -324,6 +337,10 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
     // 买卖计划价位纳入纵轴范围，否则标注线会画到画布外
     for (const p of [effectivePlan?.buyLow, effectivePlan?.buyHigh, effectivePlan?.stop, effectivePlan?.target1, effectivePlan?.target2]) {
       if (p != null) { hi = Math.max(hi, p); lo = Math.min(lo, p); }
+    }
+    // 【交易标记】实际买卖价纳入纵轴范围，确保 B/S 标记不会画到画布外
+    for (const p of [tradeMarkers?.buyPrice, tradeMarkers?.sellPrice]) {
+      if (p != null && Number.isFinite(p) && p > 0) { hi = Math.max(hi, p); lo = Math.min(lo, p); }
     }
     const pad = (hi - lo) * 0.06 || hi * 0.01 || 1;
     hi += pad;
@@ -424,6 +441,27 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
         : null,
     ].filter(Boolean) as { kind: string; y?: number; from?: number; to?: number; color: string; text: string }[];
 
+    // 【交易标记】买卖点：按日期匹配到 K 线索引；找不到日期则跳过（停牌/数据缺失不报错）。
+    // B 画在该 K 线 low 下方、S 画在 high 上方；价格短横线画在真实成交价位置。
+    const matchedMarkers = matchTradeMarkers(rows, tradeMarkers);
+    const markers = matchedMarkers.map((m) => {
+      const candle = rows[m.index];
+      const priceY = y(m.price);
+      // 图标位置：B 在最低价下方 14px、S 在最高价上方 14px，并夹在绘图区内
+      const iconY = m.kind === 'buy'
+        ? Math.min(mainBottom - 4, Math.max(PAD_T + 12, y(candle.low) + 14))
+        : Math.min(mainBottom - 4, Math.max(PAD_T + 12, y(candle.high) - 14));
+      return {
+        kind: m.kind,
+        x: cx(m.index),
+        priceY,
+        iconY,
+        color: m.kind === 'buy' ? TRADE_MARKER_COLORS.buy : TRADE_MARKER_COLORS.sell,
+        label: m.kind === 'buy' ? 'B' : 'S',
+        tooltip: tradeMarkerTooltip(m),
+      };
+    });
+
     return {
       isIntraday: false,
       candles,
@@ -446,6 +484,7 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
       ma,
       boll,
       planLines,
+      markers,
       lastX: cx(n - 1),
       intraday: null,
       // 占位（分时专用）
@@ -579,6 +618,22 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
           </g>
         ))}
 
+        {/* —— 实际成交买卖点 B/S（交易明细点开时）—— */}
+        {!view.isIntraday && view.markers.map((m, i) => (
+          <g key={'tm' + i}>
+            <title>{m.tooltip}</title>
+            {/* 成交价短横线（画在真实价格位置，便于对照 K 线） */}
+            <line x1={m.x - 9} y1={m.priceY} x2={m.x + 9} y2={m.priceY}
+              stroke={m.color} strokeWidth="1.8" opacity="0.9" />
+            {/* B/S 圆形图标：B 在 K 线下方、S 在上方 */}
+            <circle cx={m.x} cy={m.iconY} r="9" fill={m.color} opacity="0.95" style={{ cursor: 'help' }} />
+            <text x={m.x} y={m.iconY + 3.6} fontSize="11" fill="#ffffff"
+              textAnchor="middle" fontWeight="700" style={{ pointerEvents: 'none' }}>
+              {m.label}
+            </text>
+          </g>
+        ))}
+
         {/* —— 战法信号图标（末根 K 线上方）—— */}
         {signals.length > 0 && (
           <g onClick={() => setSigOpen(!sigOpen)} style={{ cursor: 'pointer' }}>
@@ -628,6 +683,12 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
               <i style={{ background: PLAN_COLORS.buy }} /> 买入区间
               <i style={{ background: PLAN_COLORS.stop }} /> 止损
               <i style={{ background: PLAN_COLORS.target }} /> 目标
+            </span>
+          )}
+          {view.markers.length > 0 && (
+            <span>
+              <i style={{ background: TRADE_MARKER_COLORS.buy }} /> 实际买入B
+              <i style={{ background: TRADE_MARKER_COLORS.sell }} /> 实际卖出S
             </span>
           )}
           <span>MA / MACD / KDJ / RSI / BOLL 均由前端基于真实 K 线自算，非上游直供</span>
