@@ -6,6 +6,9 @@ import { extractWinRateRecords, mergeWinRateRecordsAppendOnly } from '../lib/win
 import { normalizeClosedTrade, normalizeBoughtTradeStain } from '../lib/trade-consistency';
 import { isSameDayClose } from '../lib/trade-plan-validity';
 import { isMissingPlanAnomaly } from '../lib/plan-missing';
+import {
+  planShrinkBackup, pruneBackupKeys, serializeBackup, shrinkWarnMessage,
+} from '../lib/winrate-safety';
 
 const STORAGE_KEY = 'radar.winrate.v1';
 const SCHEMA_VERSION = 1;
@@ -156,6 +159,8 @@ function read(): WinRateRecord[] {
     // 占位 code='NONE' 与真实 code 业务键不同，dedupe 拦不住。
     const loaded = reconcilePlaceholderConflicts(deduped);
     if (loaded.length !== loadedRaw.length) {
+      // 【防线】加载清理导致记录数变化：减少时先备份旧数据再覆盖写回
+      guardShrink(loadedRaw, loaded, 'read');
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: SCHEMA_VERSION, records: loaded }));
       } catch {
@@ -215,6 +220,87 @@ function scheduleStartupPendingRetry(): void {
   }, 0);
 }
 
+// ───────────────────────────────────────────────────────────────────────
+// 【2026-12-07 最高优先级防线】不可逆缩减前置备份
+// 任何「操作后记录数 < 操作前」的写回，必须先备份操作前完整数据到独立 key，
+// 保留最近 3 次，并在 Console 打印醒目告警。缩减 >10% 时通知 UI 红横幅。
+// ───────────────────────────────────────────────────────────────────────
+
+/** 前端红横幅消费的缩减告警状态（稳定引用，供 useSyncExternalStore） */
+export interface ShrinkAlert {
+  before: number;
+  after: number;
+  ratio: number;
+  backupKey: string;
+  reason: string;
+}
+let shrinkAlert: ShrinkAlert | null = null;
+const shrinkListeners = new Set<() => void>();
+
+function emitShrink() {
+  for (const l of shrinkListeners) l();
+}
+
+function subscribeShrink(listener: () => void): () => void {
+  shrinkListeners.add(listener);
+  return () => {
+    shrinkListeners.delete(listener);
+  };
+}
+
+function getShrinkAlertSnapshot(): ShrinkAlert | null {
+  return shrinkAlert;
+}
+
+/** 红横幅「忽略」：仅清除本次告警状态，不影响已落盘的备份 */
+export function dismissShrinkAlert() {
+  if (shrinkAlert === null) return;
+  shrinkAlert = null;
+  emitShrink();
+}
+
+/**
+ * 缩减守卫：比较操作前后记录数，若减少则备份旧数据 + 清理旧备份 + Console 告警。
+ * 在每一次「可能减少记录数」的写回前调用。
+ *
+ * @param before 操作前完整记录（会被完整备份）
+ * @param after 操作后记录
+ * @param reason 触发原因（read / appendRecords / importWinRateJson）
+ */
+function guardShrink(before: WinRateRecord[], after: WinRateRecord[], reason: string): void {
+  const plan = planShrinkBackup(before.length, after.length, reason, before);
+  if (!plan.needed || !plan.backupKey || !plan.backup) return;
+  let backedUp = false;
+  try {
+    localStorage.setItem(plan.backupKey, serializeBackup(plan.backup));
+    backedUp = true;
+    // 保留最近 3 次：枚举当前所有 key → 纯函数算出要删的旧 key → 删除
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k) keys.push(k);
+    }
+    for (const old of pruneBackupKeys(keys)) localStorage.removeItem(old);
+  } catch {
+    /* 存储不可用：备份失败不阻断主流程，但告警仍打印 */
+  }
+  console.warn(
+    backedUp
+      ? shrinkWarnMessage(before.length, after.length, plan.backupKey)
+      : `⚠️ 记录从 ${before.length} 减到 ${after.length}，备份失败（存储不可用）`,
+  );
+  if (plan.alert) {
+    shrinkAlert = {
+      before: before.length,
+      after: after.length,
+      ratio: plan.ratio,
+      backupKey: plan.backupKey,
+      reason,
+    };
+    emitShrink();
+  }
+}
+
 /** 写回 localStorage，返回是否成功（false 表示存储不可用 → storageOk 降级） */
 function writeRecords(records: WinRateRecord[]): boolean {
   try {
@@ -266,6 +352,11 @@ export interface ImportSummary {
  * 通过 useSyncExternalStore 订阅；append/update 后 notify 所有订阅者，
  * 跨标签页 storage event 同步与 storageOk 降级逻辑原样保留。对外 API 签名不变。
  */
+/** 供 App.tsx 顶部红横幅订阅的缩减告警（缩减 >10% 才有值） */
+export function useShrinkAlert(): ShrinkAlert | null {
+  return useSyncExternalStore(subscribeShrink, getShrinkAlertSnapshot);
+}
+
 export function useWinRateStore() {
   const records = useSyncExternalStore(subscribe, getSnapshot);
   const storageOkVal = useSyncExternalStore(subscribe, getStorageOkSnapshot);
@@ -290,7 +381,10 @@ export function useWinRateStore() {
     // 【2026-12-07 占位互斥】写入真实记录后，清理同日同战法的 no_signal 占位。
     // 两条独立链路（后端空快照→占位 / 前端screen命中→真实）会先后写入，
     // 占位 code='NONE' 与真实 code 业务键不同，上面的 biz 去重拦不住。
-    const merged = reconcilePlaceholderConflicts([...state, ...fresh]);
+    const beforeMerge = [...state, ...fresh];
+    const merged = reconcilePlaceholderConflicts(beforeMerge);
+    // 【防线】占位互斥清理若导致净减少，先备份再写回
+    guardShrink(beforeMerge, merged, 'appendRecords');
     setRecords(merged);
     return { added: fresh.length };
   }, []);
@@ -351,6 +445,8 @@ export function useWinRateStore() {
       const { merged, added, skipped } = mergeWinRateRecordsAppendOnly(state, cleaned);
       // 【2026-12-07 占位互斥】导入备份后同样清理同日同战法冲突占位（避免旧脏数据回流）
       const reconciled = reconcilePlaceholderConflicts(merged);
+      // 【防线】导入合并后若因占位清理净减少，先备份再写回
+      guardShrink(merged, reconciled, 'importWinRateJson');
       setRecords(reconciled); // merged 以 state 全体为基底：只增不减，绝不覆盖旧记录
       return { ok: true, added, updated: 0, skipped, total: reconciled.length };
     } catch (e) {

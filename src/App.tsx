@@ -18,6 +18,7 @@ import { useStrategyParams } from '@/hooks/useStrategyParams';
 import { useColorBlind } from '@/hooks/useColorBlind';
 import { useWinRateRecorder } from '@/hooks/useWinRateRecorder';
 import { useIntradayMonitor } from '@/hooks/useIntradayMonitor';
+import { useShrinkAlert, dismissShrinkAlert } from '@/hooks/useWinRateStore';
 import { marketApi } from '@/services/market';
 import { INDEX_DEFS } from '@/domain/types';
 import type { BoardType } from '@/domain/board';
@@ -30,6 +31,8 @@ type TabKey = 'watch' | 'strategy' | 'board' | 'capability' | 'winrate';
 
 export default function App() {
   const [tab, setTab] = useState<TabKey>('watch');
+  // 不可逆数据缩减告警（>10%）：红横幅消费 store 的模块级状态
+  const shrinkAlert = useShrinkAlert();
 
   const health = usePolling(() => marketApi.health(), 30000);
   // 手动重连：按需求 1.5 重试 3 次、间隔 2 秒，失败后保留上次数据并标注
@@ -198,6 +201,16 @@ export default function App() {
 
   return (
     <div className="app">
+      {shrinkAlert && (
+        <div className="shrink-alert" role="alert">
+          <span className="shrink-alert-icon">⚠️</span>
+          <span className="shrink-alert-text">
+            检测到数据异常减少（{shrinkAlert.before} → {shrinkAlert.after}，缩减 {Math.round(shrinkAlert.ratio * 100)}%），
+            已自动备份到 {shrinkAlert.backupKey}，请前往数据备份页导出恢复。
+          </span>
+          <button className="shrink-alert-dismiss" onClick={dismissShrinkAlert}>忽略</button>
+        </div>
+      )}
       <SourceStatusBar
         health={health.data}
         error={health.error}

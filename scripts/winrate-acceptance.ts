@@ -126,6 +126,11 @@ import {
 import {
   reconcilePlaceholderConflicts, countPlaceholderConflicts, isNoSignalPlaceholder,
 } from '../src/lib/placeholder-reconcile';
+import {
+  planShrinkBackup, pruneBackupKeys, serializeBackup, shrinkWarnMessage,
+  shrinkRatio, makeBackupKey, BACKUP_KEY_PREFIX, BACKUP_KEY_SUFFIX,
+  KEEP_RECENT_BACKUPS, SHRINK_ALERT_RATIO,
+} from '../src/lib/winrate-safety';
 
 // ───────── 断言工具 ─────────
 let passed = 0;
@@ -4038,7 +4043,8 @@ function runPlaceholderReconcileAssertion() {
     const store = fs.readFileSync('src/hooks/useWinRateStore.ts', 'utf8');
     check(store.includes('import { reconcilePlaceholderConflicts }'), 'store 引入互斥纯函数');
     check(store.includes('const loaded = reconcilePlaceholderConflicts(deduped)'), 'read() 加载时归一化');
-    check(store.includes('const merged = reconcilePlaceholderConflicts([...state, ...fresh])'),
+    check(store.includes('const beforeMerge = [...state, ...fresh]') &&
+      store.includes('const merged = reconcilePlaceholderConflicts(beforeMerge)'),
       'appendRecords 写入时互斥清理');
     check(store.includes('const reconciled = reconcilePlaceholderConflicts(merged)'),
       'importWinRateJson 导入时互斥清理');
@@ -4059,6 +4065,102 @@ function runPlaceholderReconcileAssertion() {
     }
     check([...groups.values()].every((s) => !(s.has('empty') && s.size > 1)),
       '终态不变量：任一(日期,战法)组不共存占位与真实记录');
+  }
+}
+
+function runWinRateSafetyAssertion() {
+  const now = new Date('2026-12-07T16:44:13.123Z');
+  const before = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  const after = [{ id: 'a' }, { id: 'b' }];
+
+  section('缩减防线 SF1：缩减必备份 / 不缩减不备份 / 原因正确 / key 格式');
+  {
+    const plan = planShrinkBackup(before.length, after.length, 'read', before, now);
+    check(plan.needed === true, '记录数减少 → needed=true');
+    check(plan.backupKey === 'radar.winrate.backup.2026-12-07T16-44-13-123Z.v1',
+      `备份 key 带时间戳且以 .v1 结尾（实际 ${plan.backupKey}）`);
+    check(BACKUP_KEY_PREFIX === 'radar.winrate.backup.' && BACKUP_KEY_SUFFIX === '.v1',
+      '备份 key 前缀/后缀常量正确');
+    check(plan.backup !== null && plan.backup.version === 1 &&
+      plan.backup.beforeCount === 3 && plan.backup.afterCount === 2 &&
+      Math.abs(plan.backup.ratio - 1 / 3) < 1e-9 && plan.backup.records === before,
+      '备份对象含版本/before/after/比例/完整旧记录引用');
+    check(plan.reason === 'read' && plan.backup?.reason === 'read', '缩减原因透传到备份对象');
+    const ser = JSON.parse(serializeBackup(plan.backup!));
+    check(ser.version === 1 && ser.reason === 'read' && ser.records.length === 3 &&
+      ser.beforeCount === 3 && ser.afterCount === 2, '备份序列化完整可恢复');
+
+    const noShrink = planShrinkBackup(3, 3, 'appendRecords', before, now);
+    check(noShrink.needed === false && noShrink.backupKey === null && noShrink.backup === null,
+      '数量不变 → 不备份');
+    const grow = planShrinkBackup(2, 5, 'appendRecords', before, now);
+    check(grow.needed === false && grow.ratio === 0, '记录增加 → 不备份、比例 0');
+    check(planShrinkBackup(0, 0, 'x', [], now).needed === false &&
+      planShrinkBackup(0, 2, 'x', [], now).needed === false, '空库/增量 → 不备份');
+    check(shrinkRatio(10, 8) === 0.2 && shrinkRatio(10, 10) === 0 && shrinkRatio(0, 0) === 0,
+      'shrinkRatio 口径：(before-after)/before');
+    check(makeBackupKey(now) === plan.backupKey, 'makeBackupKey 与 plan 使用同一口径');
+  }
+
+  section('缩减防线 SF2：>10% 阈值 / 保留最近 3 次 / 文案 / 幂等');
+  {
+    check(KEEP_RECENT_BACKUPS === 3, '保留 3 次备份常量');
+    check(SHRINK_ALERT_RATIO === 0.1, '红横幅阈值 10%');
+    check(planShrinkBackup(100, 89, 'read', [], now).alert === true, '缩减 11% > 10% → 触发告警');
+    check(planShrinkBackup(100, 90, 'read', [], now).alert === false, '恰好 10% 不触发（严格大于）');
+    check(planShrinkBackup(100, 95, 'read', [], now).alert === false, '缩减 5% 不触发');
+
+    const keys = [
+      'radar.winrate.backup.2026-12-01T00-00-00-000Z.v1',
+      'radar.winrate.backup.2026-12-02T00-00-00-000Z.v1',
+      'radar.winrate.backup.2026-12-03T00-00-00-000Z.v1',
+      'radar.winrate.backup.2026-12-04T00-00-00-000Z.v1',
+      'radar.winrate.backup.2026-12-05T00-00-00-000Z.v1',
+      'radar.winrate.v1',
+    ];
+    const pruned = pruneBackupKeys(keys);
+    check(pruned.length === 2 && pruned[0].includes('12-01') && pruned[1].includes('12-02'),
+      `备份超 3 次 → 删最旧 2 次（实际删 ${JSON.stringify(pruned)}）`);
+    check(pruneBackupKeys(keys.slice(0, 3)).length === 0, '备份 ≤3 次 → 无需删');
+    check(pruneBackupKeys(keys.slice(0, 3), 1).length === 2, 'keep 参数可覆盖');
+    check(shrinkWarnMessage(800, 200, 'radar.winrate.backup.X.v1') ===
+      '⚠️ 记录从 800 减到 200，已备份到 radar.winrate.backup.X.v1', 'Console 告警文案');
+
+    const p1 = planShrinkBackup(10, 8, 'appendRecords', [{ id: 'x' }], now);
+    const p2 = planShrinkBackup(10, 8, 'appendRecords', [{ id: 'x' }], now);
+    check(JSON.stringify(p1) === JSON.stringify(p2), '同输入同输出：plan 幂等');
+    check(pruneBackupKeys(keys).join('|') === pruneBackupKeys(keys).join('|'), 'prune 幂等');
+  }
+
+  section('缩减防线 SF3：接线——三处守卫 + 红横幅 + CSS + 编译图');
+  {
+    const store = fs.readFileSync('src/hooks/useWinRateStore.ts', 'utf8');
+    check(store.includes("from '../lib/winrate-safety'"), 'store 引入安全纯函数');
+    check(store.includes("guardShrink(loadedRaw, loaded, 'read')"), 'read() 缩减备份守卫');
+    check(store.includes("guardShrink(beforeMerge, merged, 'appendRecords')"), 'appendRecords 缩减备份守卫');
+    check(store.includes("guardShrink(merged, reconciled, 'importWinRateJson')"), 'importWinRateJson 缩减备份守卫');
+    check(store.includes('localStorage.setItem(plan.backupKey, serializeBackup(plan.backup))'),
+      '备份写入先于覆盖写回');
+    check(store.includes('for (const old of pruneBackupKeys(keys)) localStorage.removeItem(old)'),
+      '清理旧备份只保留最近 3 次');
+    check(store.includes('console.warn(') && store.includes('shrinkWarnMessage('), 'Console 醒目告警');
+    check(store.includes('export function useShrinkAlert()') &&
+      store.includes('export function dismissShrinkAlert()'), 'store 暴露订阅与忽略');
+
+    const app = fs.readFileSync('src/App.tsx', 'utf8');
+    check(app.includes("import { useShrinkAlert, dismissShrinkAlert } from '@/hooks/useWinRateStore'"),
+      'App 引入告警 hook');
+    check(app.includes('const shrinkAlert = useShrinkAlert();'), 'App 顶部消费告警状态');
+    check(app.includes('className="shrink-alert"') && app.includes('检测到数据异常减少'),
+      'App 全局顶部红横幅及文案');
+    check(app.includes('onClick={dismissShrinkAlert}'), '红横幅「忽略」按钮接线');
+
+    const css = fs.readFileSync('src/styles/global.css', 'utf8');
+    check(css.includes('.shrink-alert {') && css.includes('.shrink-alert-dismiss {'),
+      '红横幅样式已落地');
+
+    const tsconfig = fs.readFileSync('tsconfig.test.json', 'utf8');
+    check(tsconfig.includes('src/lib/winrate-safety.ts'), 'winrate-safety 纳入验收编译图');
   }
 }
 
@@ -4656,6 +4758,7 @@ async function main() {
   runIntradayMarkersAssertion();
   runIntradayDateNormalizeAssertion();
   runPlaceholderReconcileAssertion();
+  runWinRateSafetyAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();
