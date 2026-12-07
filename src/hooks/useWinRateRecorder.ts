@@ -67,7 +67,7 @@ import {
 } from '../domain/winrate';
 import { useWinRateStore, getLiveRecords, applyMinuteResolution, registerMinuteResolver } from './useWinRateStore';
 import { isWithinRecordWindow, isWeekday, MARKET_CLOSE_MINS } from '../lib/tradingTime';
-import { shouldDeferSettleUntilClose } from '../lib/settle-guards';
+import { shouldDeferSettleUntilClose, shouldDeferBuySettleBeforeClose } from '../lib/settle-guards';
 import { dedupeRecords } from '../lib/record-dedupe';
 import { toFullCode } from '../lib/full-code';
 import { isOvernightWindowRecord, selectOvernightConfirmedHits } from '../lib/overnight-entry';
@@ -606,7 +606,18 @@ export function useWinRateRecorder() {
           isTodayWeekday: isWeekday(now),
           refDates,
         });
-        if (beforeClose && (ordinaryIntradayDay || overnightRecordDay || tPlus1Guard.defer)) {
+        // 【2026-12-07 买入侧守卫】待买入（open + buyPrice==null）在收盘前一律跳过日K重算，
+        // 与卖出侧 T+1 守卫对称。根因：残缺日K的 close=盘中实时价、high/low 只到当前，
+        // 用它判早盘买入窗口会把盘中已按真实分钟价买入的票覆盖成"触发超时未买入"缝合怪。
+        // 已买入（buyPrice!=null）记录不受此守卫影响，照常走卖出侧守卫与结算；
+        // 15:00 后 beforeClose=false，完整日K兜底照常补算买入（覆盖用户没开页面场景）。
+        const pendingBuyGuard = shouldDeferBuySettleBeforeClose({
+          status: rec.trade.status,
+          buyPrice: rec.trade.buyPrice,
+          beforeClose,
+        });
+        if (beforeClose && (ordinaryIntradayDay || overnightRecordDay ||
+            tPlus1Guard.defer || pendingBuyGuard)) {
           result.skippedIntraday++;
           continue;
         }

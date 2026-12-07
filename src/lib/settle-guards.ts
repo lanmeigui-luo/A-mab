@@ -95,3 +95,25 @@ export function shouldDeferSettleUntilClose(params: {
   }
   return { defer: false, sellDate, reason: '卖出日非今天，日K兜底照常' };
 }
+
+/**
+ * 【2026-12-07 买入侧守卫】待买入记录（status=open 且 buyPrice==null）在收盘前
+ * 禁止日K兜底重算买入——与卖出侧 shouldDeferSettleUntilClose 形成对称守卫。
+ *
+ * 实盘事故：待买入记录在盘中（<15:00）被日K兜底用未定稿日K（close=盘中实时价、
+ * high/low 只到当前）算买入，早盘窗口判定用残缺数据；若盘中监控此时又按真实分钟价
+ * 买入（18.02），日K重算会把这笔票盖成"触发超时未买入"+残留 unfilled 软标记，
+ * 造成"已买入却标未成交"的缝合怪。
+ *
+ * 已买入（buyPrice != null）记录返回 false → 正常走卖出侧守卫与后续结算。
+ * 15:00 后（beforeClose=false）返回 false → 用完整日K补算买入（覆盖用户没开页面场景）。
+ */
+export function shouldDeferBuySettleBeforeClose(params: {
+  status: string;
+  buyPrice: number | null | undefined;
+  beforeClose: boolean;
+}): boolean {
+  const { status, buyPrice, beforeClose } = params;
+  if (!beforeClose || status !== 'open') return false;
+  return buyPrice == null || buyPrice <= 0;
+}

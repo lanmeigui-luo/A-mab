@@ -118,6 +118,7 @@ import {
 } from '../src/lib/watch-added-price';
 import {
   shouldDeferSettleUntilClose, nextTradingDayAfter, SETTLE_CLOSE_MINS,
+  shouldDeferBuySettleBeforeClose,
 } from '../src/lib/settle-guards';
 
 // ───────── 断言工具 ─────────
@@ -3568,8 +3569,9 @@ function runSettleCloseGuardAssertion() {
     const hook = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
     check(hook.includes("from '../lib/settle-guards'"), '结算 hook 引入守卫纯函数');
     check(hook.includes('tPlus1Guard.defer'), '第三条守卫并入 beforeClose 跳过条件');
-    check(hook.includes('ordinaryIntradayDay || overnightRecordDay || tPlus1Guard.defer'),
-      '三条守卫并列（买入日/记录日/T+1卖出日）');
+    check(hook.includes('ordinaryIntradayDay || overnightRecordDay ||') &&
+      hook.includes('tPlus1Guard.defer || pendingBuyGuard'),
+      '四条守卫并列（买入日/记录日/T+1卖出日/待买入）');
     // 守卫必须放在拉K线之前（否则已用盘中K结算了才跳过毫无意义）
     const guardPos = hook.indexOf('tPlus1Guard.defer');
     const klinePos = hook.indexOf('await marketApi.kline(toFullCode(rec.code)');
@@ -3733,6 +3735,70 @@ function runStainedTradeAssertion() {
     check(!trade.anomalies.includes('entry_time_window_exceeded'),
       '已买入(monitorBought)记录重算后不再写 entry_time_window_exceeded');
     check(trade.buyPrice === 18.02, '锁价仍为盘中买入价 18.02');
+  }
+}
+
+// ───────── 买入侧 15:00 守卫（2026-12-07 对称修复） ─────────
+function runBuySideGuardAssertion() {
+  section('买入守卫 B1：盘中待买入记录 → 日K兜底跳过');
+  {
+    const pending = { status: 'open', buyPrice: null, beforeClose: true };
+    check(shouldDeferBuySettleBeforeClose(pending) === true,
+      '10:00(open, buyPrice=null) → 跳过买入口径重算');
+    check(shouldDeferBuySettleBeforeClose({ ...pending, buyPrice: 0 }) === true,
+      'buyPrice=0 视同未买入 → 跳过');
+    check(shouldDeferBuySettleBeforeClose({ ...pending, status: 'closed' }) === false,
+      '非 open 不受买入守卫影响');
+  }
+
+  section('买入守卫 B2：已买入持仓（卖出日非今天）→ 日K兜底正常结算');
+  {
+    const holding = { status: 'open', buyPrice: 18.02, beforeClose: true };
+    check(shouldDeferBuySettleBeforeClose(holding) === false,
+      '10:00 已买入(buyPrice=18.02) → 买入守卫放行');
+    // 卖出日守卫独立：卖出日为明天 → 不拦截
+    const sellGuard = shouldDeferSettleUntilClose({
+      buyDate: '2026-12-04', todayStr: '2026-12-07', nowMins: 600, isTodayWeekday: true,
+    });
+    check(sellGuard.defer === true && sellGuard.sellDate === '2026-12-07',
+      '持仓卖出日=今天(12-07) 时卖出守卫仍拦截（双守卫独立）');
+    const sellTomorrow = shouldDeferSettleUntilClose({
+      buyDate: '2026-12-07', todayStr: '2026-12-07', nowMins: 600, isTodayWeekday: true,
+    });
+    check(sellTomorrow.defer === false, '卖出日还没到(明天) → 卖出守卫放行');
+  }
+
+  section('买入守卫 B3：盘后 15:30 待买入 → 允许完整日K补算');
+  {
+    const afterClose = { status: 'open', buyPrice: null, beforeClose: false };
+    check(shouldDeferBuySettleBeforeClose(afterClose) === false,
+      '15:30(beforeClose=false) → 待买入允许日K兜底补算');
+    // 端到端：盘后日K兜底对待买入记录正常产出买入价（不阻塞）
+    const rec: any = makeRec({
+      date: '2026-12-04', strategyId: 'ultra-short', strategyName: '超短线',
+      buyLow: 10, buyHigh: 10.5, stop: 9, target1: 11, target2: 12,
+    });
+    rec.entryStyle = 'daily_only'; // 日K兜底 t_next_open 走收盘/开盘价判定
+    const daily = [...HIST, k('2026-12-05', 10.1, 10.4, 10, 10.2)];
+    const { trade } = simulateTrade(rec, daily);
+    check(trade.buyPrice != null && trade.buyPrice > 0,
+      '无守卫阻塞时 simulateTrade 仍能落盘买入价');
+  }
+
+  section('买入守卫 B4：接线与对称守卫');
+  {
+    const hook = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+    check(hook.includes('shouldDeferBuySettleBeforeClose'), '结算 hook 引入买入侧守卫');
+    check(hook.includes('tPlus1Guard.defer || pendingBuyGuard'),
+      '买入守卫与卖出守卫并列进入跳过条件');
+    const guardPos = hook.indexOf('pendingBuyGuard');
+    const klinePos = hook.indexOf('await marketApi.kline(toFullCode(rec.code)');
+    check(guardPos > 0 && klinePos > 0 && guardPos < klinePos,
+      '买入守卫在拉K线之前（不会用残缺K重算买入）');
+    const guards = fs.readFileSync('src/lib/settle-guards.ts', 'utf8');
+    check(guards.includes('export function shouldDeferBuySettleBeforeClose') &&
+      guards.includes('export function shouldDeferSettleUntilClose'),
+      '买卖两侧守卫成对存在于同一纯函数模块');
   }
 }
 
@@ -4325,6 +4391,7 @@ async function main() {
   runSettleCloseGuardAssertion();
   runIntradayGapAssertion();
   runStainedTradeAssertion();
+  runBuySideGuardAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();
