@@ -131,6 +131,9 @@ import {
   shrinkRatio, makeBackupKey, BACKUP_KEY_PREFIX, BACKUP_KEY_SUFFIX,
   KEEP_RECENT_BACKUPS, SHRINK_ALERT_RATIO,
 } from '../src/lib/winrate-safety';
+import {
+  classifyWriteError, describeWriteFailure, estimateUtf16KB,
+} from '../src/lib/winrate-storage';
 
 // ───────── 断言工具 ─────────
 let passed = 0;
@@ -4148,8 +4151,8 @@ function runWinRateSafetyAssertion() {
       store.includes('export function dismissShrinkAlert()'), 'store 暴露订阅与忽略');
 
     const app = fs.readFileSync('src/App.tsx', 'utf8');
-    check(app.includes("import { useShrinkAlert, dismissShrinkAlert } from '@/hooks/useWinRateStore'"),
-      'App 引入告警 hook');
+    check(app.includes('useShrinkAlert') && app.includes('dismissShrinkAlert') &&
+      app.includes("from '@/hooks/useWinRateStore'"), 'App 引入告警 hook');
     check(app.includes('const shrinkAlert = useShrinkAlert();'), 'App 顶部消费告警状态');
     check(app.includes('className="shrink-alert"') && app.includes('检测到数据异常减少'),
       'App 全局顶部红横幅及文案');
@@ -4161,6 +4164,63 @@ function runWinRateSafetyAssertion() {
 
     const tsconfig = fs.readFileSync('tsconfig.test.json', 'utf8');
     check(tsconfig.includes('src/lib/winrate-safety.ts'), 'winrate-safety 纳入验收编译图');
+  }
+}
+
+function runStorageWriteFailureAssertion() {
+  section('写入防吞 SF4：四类异常正确分类');
+  {
+    check(classifyWriteError({ name: 'QuotaExceededError', message: '' }, 815, 1_400_000).kind === 'quota',
+      'Chrome 风格 QuotaExceededError → quota');
+    check(classifyWriteError({ name: 'NS_ERROR_DOM_QUOTA_REACHED', message: '' }, 815, 1_400_000).kind === 'quota',
+      'Firefox 风格 NS_ERROR_DOM_QUOTA_REACHED → quota');
+    check(classifyWriteError(Object.assign(new Error('quota exceeded'), { name: 'QuotaExceededError' }), 800, 900000).kind === 'quota',
+      '带 quota 消息的异常 → quota');
+    check(classifyWriteError(new Error('Converting circular structure to JSON'), 815, 0).kind === 'serialize',
+      '循环引用 → serialize');
+    check(classifyWriteError({}, 500, 0).kind === 'unavailable',
+      '空 name/message（隐私模式/禁用存储）→ unavailable');
+    check(classifyWriteError(new Error('some weird failure'), 10, 100).kind === 'unknown',
+      '未知错误 → unknown');
+    // 元信息透传
+    const q = classifyWriteError({ name: 'QuotaExceededError' }, 815, 1_400_000);
+    check(q.recordCount === 815 && q.jsonChars === 1_400_000, '失败对象保留记录数与字符数');
+  }
+
+  section('写入防吞 SF5：告警文案醒目且含关键要素');
+  {
+    const quota = describeWriteFailure(classifyWriteError({ name: 'QuotaExceededError' }, 815, 1_400_000));
+    check(quota.includes('配额超限') && quota.includes('815') && quota.includes('刷新页面将丢失'),
+      'quota 文案含「配额超限 / 条数 / 刷新丢失」');
+    check(quota.includes('导出 JSON'), 'quota 文案引导导出备份');
+    check(estimateUtf16KB(1024) === 2 && estimateUtf16KB(0) === 0, 'UTF-16 KB 估算正确');
+    const ser = describeWriteFailure(classifyWriteError(new Error('circular'), 12, 0));
+    check(ser.includes('序列化失败') && ser.includes('刷新页面将丢失'), 'serialize 文案也强调丢失风险');
+    const unavail = describeWriteFailure(classifyWriteError({}, 3, 0));
+    check(unavail.includes('隐私模式'), 'unavailable 文案提示隐私模式');
+  }
+
+  section('写入防吞 SF6：接线——store 不静默吞 + UI 红横幅 + 编译图');
+  {
+    const store = fs.readFileSync('src/hooks/useWinRateStore.ts', 'utf8');
+    check(store.includes("from '../lib/winrate-storage'"), 'store 引入写入诊断纯函数');
+    check(store.includes('console.error(describeWriteFailure(failure), e)'),
+      'writeRecords 捕获异常后 console.error（不再裸 catch 静默）');
+    check(store.includes('export function useWriteFailure()'), 'store 暴露写入失败订阅 hook');
+    check(store.includes('writeFailure = failure;\n    emitWriteFailure();'),
+      '失败时设置状态并通知 UI');
+    check(store.includes('if (writeFailure !== null) {\n      writeFailure = null;\n      emitWriteFailure();'),
+      '写成功后清除失败告警');
+    check(!/catch \{\s*\n\s*\/\* 存储不可用：仅内存去重，不阻断加载 \*\/\s*\n\s*\}/.test(store),
+      'read() 清理写回的静默 catch 已替换');
+    const app = fs.readFileSync('src/App.tsx', 'utf8');
+    check(app.includes('useWriteFailure()') && app.includes('className="write-fail-alert"'),
+      'App.tsx 顶部写入失败红横幅已接线');
+    check(app.includes('describeWriteFailure(writeFailure)'), '红横幅复用同源诊断文案');
+    const css = fs.readFileSync('src/styles/global.css', 'utf8');
+    check(css.includes('.write-fail-alert {'), '写入失败横幅样式已落地');
+    const tsconfig = fs.readFileSync('tsconfig.test.json', 'utf8');
+    check(tsconfig.includes('src/lib/winrate-storage.ts'), 'winrate-storage 纳入验收编译图');
   }
 }
 
@@ -4759,6 +4819,7 @@ async function main() {
   runIntradayDateNormalizeAssertion();
   runPlaceholderReconcileAssertion();
   runWinRateSafetyAssertion();
+  runStorageWriteFailureAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();

@@ -9,6 +9,9 @@ import { isMissingPlanAnomaly } from '../lib/plan-missing';
 import {
   planShrinkBackup, pruneBackupKeys, serializeBackup, shrinkWarnMessage,
 } from '../lib/winrate-safety';
+import {
+  classifyWriteError, describeWriteFailure, type StorageWriteFailure,
+} from '../lib/winrate-storage';
 
 const STORAGE_KEY = 'radar.winrate.v1';
 const SCHEMA_VERSION = 1;
@@ -163,8 +166,13 @@ function read(): WinRateRecord[] {
       guardShrink(loadedRaw, loaded, 'read');
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: SCHEMA_VERSION, records: loaded }));
-      } catch {
-        /* 存储不可用：仅内存去重，不阻断加载 */
+      } catch (e) {
+        // 【防吞】清理后写回失败同样显式诊断：否则内存已清理、磁盘仍是脏数据，
+        // 下次刷新重复清理且用户毫不知情。
+        const failure = classifyWriteError(e, loaded.length, 0);
+        console.error(describeWriteFailure(failure), e);
+        writeFailure = failure;
+        emitWriteFailure();
       }
     }
     // 启动扫描：发现 pending 分钟消解记录则触发一次重试（非交易时段打开应用顺带重试；非定时器）
@@ -301,14 +309,59 @@ function guardShrink(before: WinRateRecord[], after: WinRateRecord[], reason: st
   }
 }
 
+// ───────────────────────────────────────────────────────────────────────
+// 写入失败防吞：任何 setItem / stringify 失败都必须显式诊断 + 通知 UI，
+// 绝不允许「内存 800 条、磁盘 209 条」的静默分裂（2026-12-07 补拉回退事故）。
+// ───────────────────────────────────────────────────────────────────────
+let writeFailure: StorageWriteFailure | null = null;
+const writeFailureListeners = new Set<() => void>();
+
+function emitWriteFailure() {
+  for (const l of writeFailureListeners) l();
+}
+function subscribeWriteFailure(listener: () => void): () => void {
+  writeFailureListeners.add(listener);
+  return () => {
+    writeFailureListeners.delete(listener);
+  };
+}
+function getWriteFailureSnapshot(): StorageWriteFailure | null {
+  return writeFailure;
+}
+
 /** 写回 localStorage，返回是否成功（false 表示存储不可用 → storageOk 降级） */
 function writeRecords(records: WinRateRecord[]): boolean {
+  let payload: string;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: SCHEMA_VERSION, records }));
-    return true;
-  } catch {
+    payload = JSON.stringify({ version: SCHEMA_VERSION, records });
+  } catch (e) {
+    const failure = classifyWriteError(e, records.length, 0);
+    console.error(describeWriteFailure(failure), e);
+    writeFailure = failure;
+    emitWriteFailure();
     return false;
   }
+  try {
+    localStorage.setItem(STORAGE_KEY, payload);
+    // 写成功：清除上一次的失败告警（稳定引用变化才触发订阅者）
+    if (writeFailure !== null) {
+      writeFailure = null;
+      emitWriteFailure();
+    }
+    return true;
+  } catch (e) {
+    const failure = classifyWriteError(e, records.length, payload.length);
+    // 【绝不静默吞】配额超限这类错误必须在 Console 醒目打印，并通知 UI 顶部告警。
+    console.error(describeWriteFailure(failure), e);
+    writeFailure = failure;
+    emitWriteFailure();
+    return false;
+  }
+}
+
+/** UI 顶部「写入失败」红横幅消费；写成功后自动清除 */
+export function useWriteFailure(): StorageWriteFailure | null {
+  return useSyncExternalStore(subscribeWriteFailure, getWriteFailureSnapshot);
 }
 
 /** 唯一的状态变更入口：替换内存 state → 持久化 → 通知所有订阅者 */

@@ -556,6 +556,37 @@ body {
   .shrink-alert-dismiss { background: #450A0A; color: #FEE2E2; border-color: #EF4444; }
   .shrink-alert-dismiss:hover { background: #991B1B; }
 }
+/* 写入失败告警横幅（配额超限等，内存已更新但磁盘未落——最高优先级） */
+.write-fail-alert {
+  position: sticky;
+  top: 0;
+  z-index: 501;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  background: #7F1D1D;
+  color: #FEE2E2;
+  border-bottom: 2px solid #EF4444;
+  font-size: 13px;
+  line-height: 1.5;
+  font-weight: 600;
+}
+.write-fail-alert-icon { font-size: 18px; flex: 0 0 auto; }
+.write-fail-alert-text { flex: 1 1 auto; min-width: 0; }
+.write-fail-alert-action {
+  flex: 0 0 auto;
+  padding: 5px 14px;
+  border: 1px solid #FCA5A5;
+  border-radius: 6px;
+  background: #FEE2E2;
+  color: #991B1B;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.write-fail-alert-action:hover { background: #FFFFFF; }
 /* 翻页箭头：容器子元素，absolute 挂容器外侧，随容器出现/消失/伸缩 */
 .nav-arrow {
   position: absolute;

@@ -18,12 +18,13 @@ import { useStrategyParams } from '@/hooks/useStrategyParams';
 import { useColorBlind } from '@/hooks/useColorBlind';
 import { useWinRateRecorder } from '@/hooks/useWinRateRecorder';
 import { useIntradayMonitor } from '@/hooks/useIntradayMonitor';
-import { useShrinkAlert, dismissShrinkAlert } from '@/hooks/useWinRateStore';
+import { useShrinkAlert, dismissShrinkAlert, useWriteFailure } from '@/hooks/useWinRateStore';
 import { marketApi } from '@/services/market';
 import { INDEX_DEFS } from '@/domain/types';
 import type { BoardType } from '@/domain/board';
 import type { ScreenResponse, StrategyDef } from '@/domain/strategy';
 import type { TradeMarkers } from '@/lib/trade-markers';
+import { describeWriteFailure } from '@/lib/winrate-storage';
 
 const INDEX_CODES = INDEX_DEFS.map((d) => d.code);
 
@@ -33,6 +34,8 @@ export default function App() {
   const [tab, setTab] = useState<TabKey>('watch');
   // 不可逆数据缩减告警（>10%）：红横幅消费 store 的模块级状态
   const shrinkAlert = useShrinkAlert();
+  // 写入失败告警（配额超限等）：内存已更新但磁盘未落，刷新会丢失 → 顶部强告警
+  const writeFailure = useWriteFailure();
 
   const health = usePolling(() => marketApi.health(), 30000);
   // 手动重连：按需求 1.5 重试 3 次、间隔 2 秒，失败后保留上次数据并标注
@@ -209,6 +212,18 @@ export default function App() {
             已自动备份到 {shrinkAlert.backupKey}，请前往数据备份页导出恢复。
           </span>
           <button className="shrink-alert-dismiss" onClick={dismissShrinkAlert}>忽略</button>
+        </div>
+      )}
+      {writeFailure && (
+        <div className="write-fail-alert" role="alert">
+          <span className="write-fail-alert-icon">🛑</span>
+          <span className="write-fail-alert-text">
+            {describeWriteFailure(writeFailure)}
+          </span>
+          <button
+            className="write-fail-alert-action"
+            onClick={() => setTab('winrate')}
+          >前往导出</button>
         </div>
       )}
       <SourceStatusBar
