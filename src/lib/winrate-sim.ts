@@ -644,7 +644,12 @@ export function simulateTrade(
       : null;
   const windowAllowsFallback = isFullDayEntryWindow(entryWindow);
   const dailyFallbackBuy = windowAllowsFallback ? dailyFallbackRaw : null;
-  if (dailyFallbackRaw && !dailyFallbackBuy) {
+  // 【2026-12-07 数据缝合怪修复】只有【确实没有买入价】时才可写「本笔未买入」异常。
+  // 旧实现无条件写：盘中已按真实分钟价买入(18.02)、但 monitorBought 未锁住时，
+  // 日K兜底重算会既保留 buyPrice 又盖"触发超时未买入"章 + 残留 unfilled 软标记，
+  // 造成「持仓中」Tab 显示「未成交（待复核）」的矛盾数据。
+  const alreadyBought = (record.trade.buyPrice ?? null) != null && (record.trade.buyPrice ?? 0) > 0;
+  if (dailyFallbackRaw && !dailyFallbackBuy && !alreadyBought) {
     anomalies.push('entry_time_window_exceeded');
   }
 

@@ -16,9 +16,42 @@ export function isClosedWithSell(trade: TradeRecord): boolean {
   return trade.sellDate != null && trade.sellPrice != null && trade.status === 'closed';
 }
 
-/** 是否仍应展示「未成交（待复核）」：只有尚未平仓的软标记才有复核意义 */
+/**
+ * 是否仍应展示「未成交（待复核）」：只有尚未平仓【且确实没有买入价】的软标记才有复核意义。
+ * 【2026-12-07 数据缝合怪修复】旧实现只看 status !== 'closed'，导致
+ * status=open + buyPrice=18.02（已买入，归「持仓中」Tab）+ intradayEntryResolved='unfilled'
+ * 的记录同时显示「未成交（待复核）」——一笔交易既买入又未买入。
+ * 硬不变量：有 buyDate+buyPrice ⇒ 已成交，任何"未成交"标记都是脏数据，绝不展示。
+ */
 export function shouldShowIntradayUnfilled(trade: TradeRecord): boolean {
-  return trade.intradayEntryResolved === 'unfilled' && trade.status !== 'closed';
+  if (trade.status === 'closed') return false;
+  if (trade.buyPrice != null && trade.buyPrice > 0) return false; // 已买入 → 软标记失效
+  return trade.intradayEntryResolved === 'unfilled';
+}
+
+/**
+ * 【2026-12-07】判断一条记录是否为「已买入却残留未成交标记」的脏数据（供加载归一化 / 修复按钮用）。
+ * 命中条件：有买入价 + (未成交软标记 或 entry_time_window_exceeded 异常)。
+ */
+export function isUnfilledStainOnBought(trade: TradeRecord): boolean {
+  const bought = trade.status !== 'closed' && trade.buyPrice != null && trade.buyPrice > 0;
+  if (!bought) return false;
+  return trade.intradayEntryResolved === 'unfilled' ||
+    (trade.anomalies || []).includes('entry_time_window_exceeded');
+}
+
+/**
+ * 【2026-12-07】清洗「已买入却残留未成交标记」的脏数据：清软标记 + 移除该异常，保留 buyPrice/buyDate。
+ * 与 normalizeClosedTrade 对称（那个处理已平仓，这个处理已买入未平仓）。
+ */
+export function normalizeBoughtTradeStain(trade: TradeRecord): TradeRecord {
+  if (!isUnfilledStainOnBought(trade)) return trade;
+  const anomalies = (trade.anomalies || []).filter((a) => a !== 'entry_time_window_exceeded');
+  return {
+    ...trade,
+    intradayEntryResolved: null,
+    anomalies,
+  };
 }
 
 /**

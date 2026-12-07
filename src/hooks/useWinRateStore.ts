@@ -2,7 +2,7 @@ import { useCallback, useSyncExternalStore } from 'react';
 import type { WinRateRecord, TradeRecord, MinuteResolveMeta } from '../domain/winrate';
 import { dedupeRecords, recordBusinessKey } from '../lib/record-dedupe';
 import { extractWinRateRecords, mergeWinRateRecordsAppendOnly } from '../lib/winrate-import';
-import { normalizeClosedTrade } from '../lib/trade-consistency';
+import { normalizeClosedTrade, normalizeBoughtTradeStain } from '../lib/trade-consistency';
 import { isSameDayClose } from '../lib/trade-plan-validity';
 import { isMissingPlanAnomaly } from '../lib/plan-missing';
 
@@ -127,6 +127,10 @@ function migrateWinRateRecord(r: WinRateRecord): WinRateRecord {
       };
     }
     next.trade = normalizeClosedTrade(next.trade);
+    // 【2026-12-07 数据缝合怪清理】已买入（buyPrice>0、status=open）却残留
+    // intradayEntryResolved='unfilled' / entry_time_window_exceeded 的记录：加载时清标记，
+    // 保留真实买入价与买入日。否则「持仓中」Tab 会显示「未成交（待复核）」的矛盾状态。
+    next.trade = normalizeBoughtTradeStain(next.trade);
   }
   return next;
 }

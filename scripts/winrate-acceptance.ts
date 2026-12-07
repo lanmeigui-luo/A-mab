@@ -44,7 +44,10 @@ import * as fs from 'fs';
 import { dedupeRecords, recordBusinessKey } from '../src/lib/record-dedupe';
 import { extractWinRateRecords, mergeWinRateRecordsAppendOnly } from '../src/lib/winrate-import';
 import { intradayCleanupFields } from '../src/lib/intraday-cleanup';
-import { normalizeClosedTrade, shouldShowIntradayUnfilled, isClosedWithSell } from '../src/lib/trade-consistency';
+import {
+  normalizeClosedTrade, shouldShowIntradayUnfilled, isClosedWithSell,
+  isUnfilledStainOnBought, normalizeBoughtTradeStain,
+} from '../src/lib/trade-consistency';
 import { floatingReturnPct } from '../src/lib/floating-return';
 import { paginate } from '../src/lib/paginate';
 import * as path from 'path';
@@ -2408,13 +2411,16 @@ function runTradeConsistencyAssertion() {
     check(fixed.intradayEntryResolved == null, '软标记已清');
   }
 
-  section('状态一致性 T3：尚未平仓的 unfilled 软标记保持有效');
-  {
-    const open = {
-      ...baseTrade, status: 'open' as const, sellDate: null, sellPrice: null,
-      returnPct: null, intradayEntryResolved: 'unfilled' as const,
-    };
-    check(shouldShowIntradayUnfilled(open), 'open + unfilled 仍显示待复核');
+section('状态一致性 T3：尚未平仓的 unfilled 软标记保持有效');
+{
+const open = {
+...baseTrade, status: 'open' as const, sellDate: null, sellPrice: null,
+// 【2026-12-07 修正】待复核必须"真的没买入"：buyPrice 必须为 null。
+// 旧断言沿用 baseTrade 的 buyPrice（>0），固化了"已买入却标未成交"的缝合怪 bug。
+buyPrice: null, buyDate: null,
+returnPct: null, intradayEntryResolved: 'unfilled' as const,
+};
+check(shouldShowIntradayUnfilled(open), 'open(未买入) + unfilled 仍显示待复核');
     check(normalizeClosedTrade(open).intradayEntryResolved === 'unfilled', '无卖出证据不被归一化改写');
   }
 
@@ -3651,6 +3657,85 @@ function runIntradayGapAssertion() {
   }
 }
 
+// ───────── 数据缝合怪：已买入却标未成交（2026-12-07） ─────────
+function runStainedTradeAssertion() {
+  section('缝合怪 S1：有买入价 + unfilled 软标记 → 不再显示「未成交（待复核）」');
+  {
+    const mk = (over: any = {}): any => ({
+      buyDate: '2026-12-07', buyPrice: 18.02, sellDate: null, sellPrice: null,
+      holdDays: null, returnPct: null, sellReason: 'unknown', status: 'open',
+      anomalies: [], backfilled: false, intradayEntryResolved: 'unfilled', ...over,
+    });
+    // 截图真实数据：新国都 18.02 / 盘中买入 / 未成交（待复核）/ entry_time_window_exceeded
+    const stained = mk({ anomalies: ['entry_time_window_exceeded'] });
+    check(shouldShowIntradayUnfilled(stained) === false,
+      'buyPrice>0 + unfilled → 不显示未成交（修复前会显示，造成缝合怪）');
+    check(shouldShowIntradayUnfilled(mk({ intradayEntryResolved: null })) === false,
+      '已买入无软标记 → 不显示未成交');
+    check(shouldShowIntradayUnfilled(mk({ buyPrice: null, intradayEntryResolved: 'unfilled' })) === true,
+      '未买入 + unfilled → 仍显示待复核（零回归）');
+    check(shouldShowIntradayUnfilled(mk({ status: 'closed', buyPrice: null })) === false,
+      '已平仓 → 不显示（零回归）');
+  }
+
+  section('缝合怪 S2：脏数据识别与归一化清理');
+  {
+    const mk = (over: any = {}): any => ({
+      buyDate: '2026-12-07', buyPrice: 18.02, sellDate: null, sellPrice: null,
+      holdDays: null, returnPct: null, sellReason: 'unknown', status: 'open',
+      anomalies: ['entry_time_window_exceeded'], backfilled: false,
+      intradayEntryResolved: 'unfilled', ...over,
+    });
+    const dirty = mk();
+    check(isUnfilledStainOnBought(dirty) === true, '识别：已买入+超时异常+软标记 = 脏数据');
+    const cleaned = normalizeBoughtTradeStain(dirty);
+    check(cleaned.intradayEntryResolved === null, '清理：软标记清空');
+    check(!cleaned.anomalies.includes('entry_time_window_exceeded'), '清理：超时异常移除');
+    check(cleaned.buyPrice === 18.02 && cleaned.buyDate === '2026-12-07', '清理：买入价/买入日原样保留');
+    check(normalizeBoughtTradeStain(cleaned) === cleaned, '幂等：再清一次不变化');
+    const clean = mk({ intradayEntryResolved: 'bought', anomalies: [] });
+    check(normalizeBoughtTradeStain(clean) === clean, '干净记录原样返回（零回归）');
+    const unfilled = mk({ buyPrice: null });
+    check(normalizeBoughtTradeStain(unfilled) === unfilled, '未买入记录不动（零回归）');
+  }
+
+  section('缝合怪 S3：污染源头 + 加载归一化接线');
+  {
+    const sim = fs.readFileSync('src/lib/winrate-sim.ts', 'utf8');
+    check(sim.includes('if (dailyFallbackRaw && !dailyFallbackBuy && !alreadyBought)'),
+      '日K兜底写"未买入"异常前检查 alreadyBought');
+    check(sim.includes('const alreadyBought = (record.trade.buyPrice ?? null) != null'),
+      'alreadyBought 基于买入价判定');
+    const store = fs.readFileSync('src/hooks/useWinRateStore.ts', 'utf8');
+    check(store.includes('normalizeBoughtTradeStain(next.trade)'),
+      '加载时归一化清理已买入缝合怪记录');
+    const table = fs.readFileSync('src/components/WinRateTradeTable.tsx', 'utf8');
+    check(table.includes('shouldShowIntradayUnfilled(r.trade)'),
+      '表格状态列使用修正后的判定函数');
+
+    // 端到端：已买入记录经 simulateTrade 重算不再被盖"未买入"章
+    const record: any = makeRec({
+      date: '2026-12-04', strategyId: 'ultra-short', strategyName: '超短线',
+      buyLow: 18.02, buyHigh: 18.38, stop: 16.26, target1: 19.71, target2: 20.10,
+    });
+    record.entryStyle = 'intraday_limit';
+    record.buyTiming = 't_next_open';
+    record.trade.buyDate = '2026-12-07';
+    record.trade.buyPrice = 18.02;
+    record.trade.monitorBought = true;
+    record.trade.intradayEntryResolved = 'unfilled'; // 模拟脏软标记
+    const daily = [...HIST,
+      k('2026-12-05', 17.5, 18, 17.4, 17.9),
+      k('2026-12-07', 18.02, 18.6, 17.8, 18.3),
+      k('2026-12-08', 18.3, 18.5, 18.1, 18.2),
+    ];
+    const { trade } = simulateTrade(record, daily);
+    check(!trade.anomalies.includes('entry_time_window_exceeded'),
+      '已买入(monitorBought)记录重算后不再写 entry_time_window_exceeded');
+    check(trade.buyPrice === 18.02, '锁价仍为盘中买入价 18.02');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -4239,6 +4324,7 @@ async function main() {
   runWatchTableAlignmentAssertion();
   runSettleCloseGuardAssertion();
   runIntradayGapAssertion();
+  runStainedTradeAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();
