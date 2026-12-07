@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import type { WinRateRecord, TradeRecord, MinuteResolveMeta } from '../domain/winrate';
 import { dedupeRecords, recordBusinessKey } from '../lib/record-dedupe';
+import { reconcilePlaceholderConflicts } from '../lib/placeholder-reconcile';
 import { extractWinRateRecords, mergeWinRateRecordsAppendOnly } from '../lib/winrate-import';
 import { normalizeClosedTrade, normalizeBoughtTradeStain } from '../lib/trade-consistency';
 import { isSameDayClose } from '../lib/trade-plan-validity';
@@ -149,7 +150,11 @@ function read(): WinRateRecord[] {
       .map((r) => migrateWinRateRecord(r));
     // 【启动清理】同一 (日期, 战法, 股票) 只保留第一条。历史 bug：StrictMode 双调用 +
     // appendRecords 仅按随机 id 去重 → 同业务键写入两条内容相同、id 不同的记录。
-    const loaded = dedupeRecords(loadedRaw);
+    const deduped = dedupeRecords(loadedRaw);
+    // 【2026-12-07 占位互斥】同日同战法若既有真实记录又有 no_signal 占位 → 删占位。
+    // 根因：后端快照(空hits→占位)与前端 recordStrategy(命中→真实)两条独立链路各写一次，
+    // 占位 code='NONE' 与真实 code 业务键不同，dedupe 拦不住。
+    const loaded = reconcilePlaceholderConflicts(deduped);
     if (loaded.length !== loadedRaw.length) {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: SCHEMA_VERSION, records: loaded }));
@@ -282,7 +287,11 @@ export function useWinRateStore() {
       fresh.push(r);
     }
     if (fresh.length === 0) return { added: 0 };
-    setRecords([...state, ...fresh]);
+    // 【2026-12-07 占位互斥】写入真实记录后，清理同日同战法的 no_signal 占位。
+    // 两条独立链路（后端空快照→占位 / 前端screen命中→真实）会先后写入，
+    // 占位 code='NONE' 与真实 code 业务键不同，上面的 biz 去重拦不住。
+    const merged = reconcilePlaceholderConflicts([...state, ...fresh]);
+    setRecords(merged);
     return { added: fresh.length };
   }, []);
 
@@ -340,8 +349,10 @@ export function useWinRateStore() {
       }
       const cleaned = incoming.map((r) => migrateWinRateRecord(r));
       const { merged, added, skipped } = mergeWinRateRecordsAppendOnly(state, cleaned);
-      setRecords(merged); // merged 以 state 全体为基底：只增不减，绝不覆盖旧记录
-      return { ok: true, added, updated: 0, skipped, total: merged.length };
+      // 【2026-12-07 占位互斥】导入备份后同样清理同日同战法冲突占位（避免旧脏数据回流）
+      const reconciled = reconcilePlaceholderConflicts(merged);
+      setRecords(reconciled); // merged 以 state 全体为基底：只增不减，绝不覆盖旧记录
+      return { ok: true, added, updated: 0, skipped, total: reconciled.length };
     } catch (e) {
       return { ok: false, reason: (e as Error).message, added: 0, updated: 0, skipped: 0, total: state.length };
     }

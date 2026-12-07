@@ -123,6 +123,9 @@ import {
 import {
   matchTradeMarkers, matchIntradayTradeMarkers, tradeMarkerTooltip, normalizeDateKey,
 } from '../src/lib/trade-markers';
+import {
+  reconcilePlaceholderConflicts, countPlaceholderConflicts, isNoSignalPlaceholder,
+} from '../src/lib/placeholder-reconcile';
 
 // ───────── 断言工具 ─────────
 let passed = 0;
@@ -3970,6 +3973,95 @@ function runIntradayDateNormalizeAssertion() {
   }
 }
 
+// ───────── 同日同战法占位互斥（2026-12-07 隔夜 double record） ─────────
+function runPlaceholderReconcileAssertion() {
+  const mk = (date: string, strategyId: string, code: string, status: string, anomalies: string[] = []): any => ({
+    id: `${date}_${strategyId}_${code}`, date, strategyId, code, trade: { status, anomalies },
+  });
+  section('占位互斥 PH1：同日同战法真实记录 + no_signal → 删占位');
+  {
+    // 截图真实场景：12-07 隔夜持股法，空仓NONE + 浙江东方600120共存
+    const records = [
+      mk('2026-12-07', 'overnight-hold', 'NONE', 'empty'),
+      mk('2026-12-07', 'overnight-hold', '600120', 'open'),
+    ];
+    check(isNoSignalPlaceholder(records[0]) === true, 'NONE/empty 识别为占位');
+    check(isNoSignalPlaceholder(records[1]) === false, '真实记录不识别为占位');
+    const cleaned = reconcilePlaceholderConflicts(records);
+    check(cleaned.length === 1 && cleaned[0].code === '600120',
+      `12-07隔夜：删NONE占位，留浙江东方（实际 ${JSON.stringify(cleaned.map((r: any) => r.code))}）`);
+    check(countPlaceholderConflicts(records) === 1, '诊断计数=1');
+  }
+
+  section('占位互斥 PH2：不误删——无冲突 / snapshot_missing / 不同日 / 不同战法');
+  {
+    const onlyPlaceholder = [mk('2026-12-07', 'overnight-hold', 'NONE', 'empty')];
+    check(reconcilePlaceholderConflicts(onlyPlaceholder) === onlyPlaceholder,
+      '只有占位无真实记录 → 原样保留（同一引用）');
+    const onlyReal = [mk('2026-12-07', 'overnight-hold', '600120', 'open')];
+    check(reconcilePlaceholderConflicts(onlyReal) === onlyReal, '只有真实记录 → 原样返回');
+    const snapMissing = [
+      mk('2026-12-07', 'overnight-hold', 'NONE', 'empty', ['snapshot_missing']),
+      mk('2026-12-07', 'overnight-hold', '600120', 'open'),
+    ];
+    check(reconcilePlaceholderConflicts(snapMissing).length === 1 &&
+      reconcilePlaceholderConflicts(snapMissing)[0].code === '600120',
+      'snapshot_missing 占位与真实记录同样互斥：有真实票证明跑成了，删占位');
+    const diffDay = [
+      mk('2026-12-06', 'overnight-hold', 'NONE', 'empty'),
+      mk('2026-12-07', 'overnight-hold', '600120', 'open'),
+    ];
+    check(reconcilePlaceholderConflicts(diffDay).length === 2, '不同日 → 不删');
+    const diffStrategy = [
+      mk('2026-12-07', 'ma-bull', 'NONE', 'empty'),
+      mk('2026-12-07', 'overnight-hold', '600120', 'open'),
+    ];
+    check(reconcilePlaceholderConflicts(diffStrategy).length === 2, '不同战法 → 不删');
+    // invalid（14:57 unfilled）也算真实记录
+    const invalidReal = [
+      mk('2026-12-07', 'overnight-hold', 'NONE', 'empty'),
+      mk('2026-12-07', 'overnight-hold', '600120', 'invalid', ['intraday_unfilled']),
+    ];
+    check(reconcilePlaceholderConflicts(invalidReal).length === 1,
+      'invalid 真实记录也触发删占位（有 code 即真实）');
+    check(reconcilePlaceholderConflicts([]).length === 0, '空数组 → 空');
+    const idem = [
+      mk('2026-12-07', 'overnight-hold', 'NONE', 'empty'),
+      mk('2026-12-07', 'overnight-hold', '600120', 'open'),
+    ];
+    check(reconcilePlaceholderConflicts(idem).length === 1 &&
+      reconcilePlaceholderConflicts(idem)[0].code === '600120', '幂等：再清一次结果一致');
+  }
+
+  section('占位互斥 PH3：接线——写入/加载/导入三处归一化 + 快照侧未重跑');
+  {
+    const store = fs.readFileSync('src/hooks/useWinRateStore.ts', 'utf8');
+    check(store.includes('import { reconcilePlaceholderConflicts }'), 'store 引入互斥纯函数');
+    check(store.includes('const loaded = reconcilePlaceholderConflicts(deduped)'), 'read() 加载时归一化');
+    check(store.includes('const merged = reconcilePlaceholderConflicts([...state, ...fresh])'),
+      'appendRecords 写入时互斥清理');
+    check(store.includes('const reconciled = reconcilePlaceholderConflicts(merged)'),
+      'importWinRateJson 导入时互斥清理');
+    const snap = fs.readFileSync('server/winrateSnapshot.mjs', 'utf8');
+    check(snap.includes('def.skipFullSnapshot && (await snapshotHasStrategy(date, def.id))'),
+      '15:05 全量对 skipFullSnapshot 战法有跳过守卫（非重跑根因）');
+    // 终态不变量断言：清理后同组不可能同时有 empty 和真实记录
+    const after = reconcilePlaceholderConflicts([
+      mk('2026-12-07', 'overnight-hold', 'NONE', 'empty'),
+      mk('2026-12-07', 'overnight-hold', '600120', 'open'),
+      mk('2026-12-07', 'ma-bull', 'NONE', 'empty'),
+    ]);
+    const groups = new Map<string, Set<string>>();
+    for (const r of after) {
+      const k = `${r.date}:${r.strategyId}`;
+      if (!groups.has(k)) groups.set(k, new Set());
+      groups.get(k)!.add(r.trade.status);
+    }
+    check([...groups.values()].every((s) => !(s.has('empty') && s.size > 1)),
+      '终态不变量：任一(日期,战法)组不共存占位与真实记录');
+  }
+}
+
 function runPlanHardGateAssertion() {
   section('计划死规矩 G1：buyLow/stop 缺失一律不可交易');
   {
@@ -4563,6 +4655,7 @@ async function main() {
   runTradeMarkersAssertion();
   runIntradayMarkersAssertion();
   runIntradayDateNormalizeAssertion();
+  runPlaceholderReconcileAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
   runFinalCloseoutAssertion();

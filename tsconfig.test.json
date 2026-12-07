@@ -34,6 +34,7 @@
     "src/lib/watch-added-price.ts",
     "src/lib/settle-guards.ts",
     "src/lib/trade-markers.ts",
+    "src/lib/placeholder-reconcile.ts",
     "src/lib/market-colors.ts",
     "src/lib/market-fallback.ts",
     "src/lib/prev-close.ts",
