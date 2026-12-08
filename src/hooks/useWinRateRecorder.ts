@@ -713,8 +713,12 @@ export function useWinRateRecorder() {
         const ok = updateTrade(rec.id, {
           buyDate: trade.buyDate,
           buyPrice: trade.buyPrice,
+          // 【2026-12-08】时间字段：日K兜底绝不新写入买卖时刻（保留盘中监控已写入的值；
+          // 纯日K结算的记录这两个字段自始为空 → 分时图不画，绝不造假）。残缺计划撤销买入时清空。
+          buyTime: planIncomplete ? null : (rec.trade.buyTime ?? null),
           invalidDate: trade.invalidDate ?? null, // 未成交判定日，明细表「信号 / 判定日」列使用
           sellDate: trade.sellDate,
+          sellTime: planIncomplete ? null : (rec.trade.sellTime ?? null),
           sellPrice: trade.sellPrice,
           holdDays: trade.holdDays,
           returnPct: trade.returnPct,

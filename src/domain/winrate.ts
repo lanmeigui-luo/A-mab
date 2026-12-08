@@ -321,10 +321,20 @@ export interface TradeRecord {
   buyDate: string | null;
   /** 买入价（元）；记录时无成交模拟则为 null */
   buyPrice: number | null;
+  /**
+   * 买入时刻 HH:mm（仅盘中监控实时触发时写入，如 "09:45"）。
+   * 日K兜底结算的买卖绝对不写此字段（留空）——分时图据此精确打点，无时间则不画，绝不造假。
+   */
+  buyTime?: string | null;
   /** 卖出日期 YYYY-MM-DD；未卖出为 null */
   sellDate: string | null;
   /** 卖出价（元）；未卖出为 null */
   sellPrice: number | null;
+  /**
+   * 卖出时刻 HH:mm（仅盘中监控实时触发时写入，如 "10:15"）。
+   * 日K兜底结算的买卖绝对不写此字段（留空）。
+   */
+  sellTime?: string | null;
   /** 实际持有天数（交易日）；未平仓为 null */
   holdDays: number | null;
   /** 收益率 % = (sellPrice - buyPrice) / buyPrice * 100；未平仓为 null */

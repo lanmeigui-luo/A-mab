@@ -122,6 +122,7 @@ import {
 } from '../src/lib/settle-guards';
 import {
   matchTradeMarkers, matchIntradayTradeMarkers, tradeMarkerTooltip, normalizeDateKey,
+  normalizeTimeKey, findLatestTradeMarkers,
 } from '../src/lib/trade-markers';
 import {
   reconcilePlaceholderConflicts, countPlaceholderConflicts, isNoSignalPlaceholder,
@@ -3872,8 +3873,8 @@ function runTradeMarkersAssertion() {
     check(app.includes('tradeMarkers={detail.tradeMarkers}'), 'App → StockDetail 传参');
     check(app.includes('tradeMarkers: null } : d)'), '翻页时清空买卖点（防串记录）');
     const detail = fs.readFileSync('src/components/StockDetail.tsx', 'utf8');
-    check(detail.includes('tradeMarkers = null') && detail.includes('tradeMarkers={tradeMarkers}'),
-      'StockDetail 接收并传给 KlineChart');
+    check(detail.includes('tradeMarkers = null') && detail.includes('tradeMarkers={effectiveTradeMarkers}'),
+      'StockDetail 接收外部传参（兜底）+ 用全局匹配结果传给 KlineChart');
     const chart = fs.readFileSync('src/components/KlineChart.tsx', 'utf8');
     check(chart.includes('matchTradeMarkers(rows, tradeMarkers)'), 'KlineChart 用纯函数匹配标记');
     check(chart.includes('y1={m.priceY}'), 'KlineChart 画成交价短横线');
@@ -3885,42 +3886,82 @@ function runTradeMarkersAssertion() {
 
 // ───────── 分时图 B/S 标记（2026-12-07） ─────────
 function runIntradayMarkersAssertion() {
-  section('分时标记 IM1：按分时日期匹配买卖点（无分钟时点 → 价格水平线）');
+  section('分时标记 IM1：日期 + 精确时刻都匹配才画（同花顺精确打点）');
   {
-    const trade = { buyDate: '2026-12-07', buyPrice: 18.02, sellDate: '2026-12-07', sellPrice: 19.5 };
+    const trade = {
+      buyDate: '2026-12-07', buyPrice: 18.02, buyTime: '09:45',
+      sellDate: '2026-12-07', sellPrice: 19.5, sellTime: '14:30',
+    };
     const both = matchIntradayTradeMarkers('2026-12-07', trade);
     check(both.length === 2 && both[0].kind === 'buy' && both[0].price === 18.02 &&
-      both[1].kind === 'sell' && both[1].price === 19.5,
-      `分时日=买卖日 → 两点都画（实际 ${JSON.stringify(both)}）`);
-    check(both[0].tooltip.includes('无分钟时点'), 'tooltip 诚实标注无分钟时点');
-    const buyOnly = matchIntradayTradeMarkers('2026-12-07', { buyDate: '2026-12-07', buyPrice: 18.02 });
-    check(buyOnly.length === 1 && buyOnly[0].kind === 'buy', '持仓中只画 B');
+      both[0].time === '09:45' && both[1].kind === 'sell' && both[1].price === 19.5 &&
+      both[1].time === '14:30',
+      `分时日=买卖日 + 有时间 → 两点都画（实际 ${JSON.stringify(both)}）`);
+    check(both[0].tooltip.includes('09:45') && !both[0].tooltip.includes('无分钟时点'),
+      'tooltip 带精确时刻，不再写「无分钟时点」');
+    const buyOnly = matchIntradayTradeMarkers('2026-12-07', {
+      buyDate: '2026-12-07', buyPrice: 18.02, buyTime: '10:15',
+    });
+    check(buyOnly.length === 1 && buyOnly[0].kind === 'buy' && buyOnly[0].time === '10:15',
+      '持仓中只画 B（带时刻）');
   }
 
-  section('分时标记 IM2：日期不匹配 / 缺值 → 不画');
+  section('分时标记 IM1b：无 buyTime/sellTime（日K兜底/历史老记录）→ 分时图什么都不画');
   {
-    const trade = { buyDate: '2026-12-04', buyPrice: 18.02, sellDate: '2026-12-08', sellPrice: 19.5 };
+    const trade = { buyDate: '2026-12-07', buyPrice: 18.02, sellDate: '2026-12-07', sellPrice: 19.5 };
+    check(matchIntradayTradeMarkers('2026-12-07', trade).length === 0,
+      '日期匹配但无时间字段 → 0 标记（绝不造假）');
+    check(matchIntradayTradeMarkers('2026-12-07', {
+      buyDate: '2026-12-07', buyPrice: 18.02, buyTime: null,
+    }).length === 0, 'buyTime 显式 null → 不画');
+    check(matchIntradayTradeMarkers('2026-12-07', {
+      buyDate: '2026-12-07', buyPrice: 18.02, buyTime: 'quote',
+    }).length === 0, 'buyTime 非时刻值 → 不画');
+  }
+
+  section('分时标记 IM2：日期不匹配 / 缺值 / 时刻格式 → 不画或归一化');
+  {
+    const trade = {
+      buyDate: '2026-12-04', buyPrice: 18.02, buyTime: '09:35',
+      sellDate: '2026-12-08', sellPrice: 19.5, sellTime: '10:00',
+    };
     check(matchIntradayTradeMarkers('2026-12-07', trade).length === 0,
       '分时日与买卖日都不等 → 不画');
-    check(matchIntradayTradeMarkers('2026-12-04', trade).length === 1,
+    check(matchIntradayTradeMarkers('2026-12-04', trade).length === 1 &&
+      matchIntradayTradeMarkers('2026-12-04', trade)[0].kind === 'buy',
       '只匹配买入日 → 只画 B');
     check(matchIntradayTradeMarkers(null, trade).length === 0, '无分时日期 → 不画');
     check(matchIntradayTradeMarkers('2026-12-07', null).length === 0, '无 trade → 不画');
-    check(matchIntradayTradeMarkers('2026-12-07', { buyDate: '2026-12-07', buyPrice: 0 }).length === 0,
-      '价格非法 → 跳过');
+    check(matchIntradayTradeMarkers('2026-12-07', {
+      buyDate: '2026-12-07', buyPrice: 0, buyTime: '09:45',
+    }).length === 0, '价格非法 → 跳过');
+    // 时刻格式归一化："2026-12-07 09:45:00" / "T09:45:00" / "0945"
+    for (const raw of ['2026-12-07 09:45:00', 'T09:45:00', '0945', '09:45']) {
+      const r = matchIntradayTradeMarkers('2026-12-07', {
+        buyDate: '2026-12-07', buyPrice: 18.02, buyTime: raw,
+      });
+      check(r.length === 1 && r[0].time === '09:45', `时刻格式 ${raw} → 09:45`);
+    }
   }
 
-  section('分时标记 IM3：接线与日K标记互不干扰');
+  section('分时标记 IM3：接线与日K标记互不干扰（水平虚线已删除）');
   {
     const detail = fs.readFileSync('src/components/StockDetail.tsx', 'utf8');
     check(detail.includes('intradayDate={isIntraday ? (minute.data?.date ?? null) : null}'),
       'StockDetail 从 MinuteResponse.date 传分时日期');
+    check(detail.includes('findLatestTradeMarkers(wr.records, fullCode)'),
+      'StockDetail 按 fullCode 从全量记录自动找最近交易（不依赖外部传参）');
+    check(detail.includes('effectiveTradeMarkers'), '全局标记结果用于 K 线渲染');
     const chart = fs.readFileSync('src/components/KlineChart.tsx', 'utf8');
     check(chart.includes('matchIntradayTradeMarkers(intradayDate, tradeMarkers)'),
       'KlineChart 分时 view 用纯函数匹配');
     check(chart.includes('view.isIntraday && view.markers.map'), '分时 marker 独立渲染段');
-    check(chart.includes('strokeDasharray="7 4"'), '分时画水平虚线（无分钟时点）');
-    check(chart.includes('!view.isIntraday && view.markers.map'), '日K marker 渲染段保留（不受影响）');
+    check(!chart.includes('strokeDasharray="7 4"'), '分时水平虚线已彻底删除');
+    check(chart.includes('intradaySlot(m.time)'), '分时按时刻 → X 槽位精确打点');
+    check(chart.includes('polygon') && chart.includes('m.iconY - 5'), '日K 画三角箭头（同花顺风格）');
+    check(!chart.includes('x1={m.x - 9}'), '日K 成交价短横线已删除');
+    check(chart.includes("buy: '#16a34a'") && chart.includes("sell: '#dc2626'"),
+      'B 绿色 / S 红色');
     const mm = fs.readFileSync('src/lib/trade-markers.ts', 'utf8');
     check(mm.includes('export function matchIntradayTradeMarkers') &&
       mm.includes('export function matchTradeMarkers'), '分时与日K匹配函数并存');
@@ -3942,25 +3983,30 @@ function runIntradayDateNormalizeAssertion() {
     check(normalizeDateKey(null) === '' && normalizeDateKey('') === '', '空值 → 空串');
   }
 
-  section('分时修复 DN2：用户强断言用例——intradayDate带时分秒必须匹配');
+  section('分时修复 DN2：用户强断言用例——intradayDate带时分秒 + 精确时刻必须匹配');
   {
-    const trade = { buyDate: '2026-12-07', buyPrice: 18.02, sellDate: '2026-12-07', sellPrice: 19.5 };
+    const trade = {
+      buyDate: '2026-12-07', buyPrice: 18.02, buyTime: '09:45',
+      sellDate: '2026-12-07', sellPrice: 19.5, sellTime: '14:30',
+    };
     const t = matchIntradayTradeMarkers('2026-12-07 15:00:00', trade);
     check(t.length === 2 && t[0].kind === 'buy' && t[1].kind === 'sell',
-      `带时分秒的intradayDate + 纯日期buyDate → 两点都匹配（实际 ${JSON.stringify(t)}）`);
+      `带时分秒的intradayDate + 纯日期buyDate + 精确时刻 → 两点都匹配（实际 ${JSON.stringify(t)}）`);
   }
 
   section('分时修复 DN3：实测接口格式 20261207 必须匹配');
   {
-    const trade = { buyDate: '2026-12-07', buyPrice: 18.02 };
+    const trade = { buyDate: '2026-12-07', buyPrice: 18.02, buyTime: '09:40' };
     const t = matchIntradayTradeMarkers('20261207', trade);
     check(t.length === 1 && t[0].kind === 'buy' && t[0].price === 18.02,
       `接口真实格式 20261207 + buyDate 2026-12-07 → B 标记（实际 ${JSON.stringify(t)}）`);
-    const sellOnly = matchIntradayTradeMarkers('20261207', { sellDate: '2026-12-07', sellPrice: 19.5 });
+    const sellOnly = matchIntradayTradeMarkers('20261207', {
+      sellDate: '2026-12-07', sellPrice: 19.5, sellTime: '10:15',
+    });
     check(sellOnly.length === 1 && sellOnly[0].kind === 'sell', '同理 S 标记');
-    // 真实场景：四川长虹记录日12-04、买入日12-07，分时date=20261207
+    // 真实场景：四川长虹记录日12-04、买入日12-07，分时date=20261207（盘中买入带时刻）
     const sichuan = matchIntradayTradeMarkers('20261207', {
-      buyDate: '2026-12-07', buyPrice: 10.5, sellDate: null, sellPrice: null,
+      buyDate: '2026-12-07', buyPrice: 10.5, buyTime: '09:52', sellDate: null, sellPrice: null,
     });
     check(sichuan.length === 1 && sichuan[0].kind === 'buy', '四川长虹场景：今天买入 → 分时画 B');
   }
@@ -3978,6 +4024,74 @@ function runIntradayDateNormalizeAssertion() {
     check(chart.includes('matchIntradayTradeMarkers(intradayDate, tradeMarkers)') &&
       chart.includes('view.isIntraday && view.markers.map'),
       '分时渲染链路：匹配→赋值→绘制 完整');
+  }
+}
+
+// ───────── 全局标记 + 时间写入（2026-12-08 同花顺式重构） ─────────
+function runTradeMarkerGlobalAssertion() {
+  section('全局标记 GT1：按 fullCode 从全量记录找最近一次真实买卖');
+  {
+    const records = [
+      { code: '600120', date: '2026-12-01', trade: { buyDate: '2026-12-01', buyPrice: 18, sellDate: '2026-12-03', sellPrice: 19, buyTime: '09:35', sellTime: '10:00' } },
+      { code: '600120', date: '2026-12-05', trade: { buyDate: '2026-12-05', buyPrice: 20, sellDate: null, sellPrice: null, buyTime: '14:57' } },
+      { code: '000001', date: '2026-12-06', trade: { buyDate: '2026-12-06', buyPrice: 11, sellDate: null, sellPrice: null } },
+    ];
+    const sh = findLatestTradeMarkers(records, 'sh600120');
+    check(sh != null && sh.buyPrice === 20 && sh.buyTime === '14:57' && sh.sellPrice == null,
+      `sh600120 → 最近一次 12-05 买入（实际 ${JSON.stringify(sh)}）`);
+    const sz = findLatestTradeMarkers(records, 'sz000001');
+    check(sz != null && sz.buyPrice === 11 && sz.buyTime == null,
+      'sz000001 → 唯一记录；无时间字段原样保留（分时自然不画）');
+    check(findLatestTradeMarkers(records, 'sh999999') === null, '无匹配代码 → null（不画）');
+    check(findLatestTradeMarkers(null, 'sh600120') === null, 'null records → null');
+    check(findLatestTradeMarkers(records, null) === null, 'null fullCode → null');
+    // 纯 6 位 code 也兼容
+    check(findLatestTradeMarkers(records, '600120')?.buyPrice === 20, '纯 6 位 code 兼容');
+    // 未买入（buyPrice=null）不算真实交易
+    const noBuy = [{ code: '300130', date: '2026-12-07', trade: { buyDate: null, buyPrice: null } }];
+    check(findLatestTradeMarkers(noBuy, 'sz300130') === null, '只有占位/未买入 → null');
+  }
+
+  section('全局标记 GT2：StockDetail 翻页/任意入口自动跟随（静态接线）');
+  {
+    const detail = fs.readFileSync('src/components/StockDetail.tsx', 'utf8');
+    check(detail.includes('useMemo'), 'StockDetail 用 useMemo 缓存自动匹配');
+    const depLine = detail.match(/findLatestTradeMarkers\(wr\.records, fullCode\)[\s\S]{0,80}/);
+    check(depLine != null && depLine[0].includes('wr.records') && depLine[0].includes('fullCode'),
+      '自动匹配依赖 wr.records + fullCode（fullCode 变化翻页自动重算）');
+  }
+
+  section('时间写入 TW1：盘中写时刻，日K兜底不写（静态接线）');
+  {
+    const domain = fs.readFileSync('src/domain/winrate.ts', 'utf8');
+    check(domain.includes('buyTime?: string | null') && domain.includes('sellTime?: string | null'),
+      'TradeRecord 增加可选 buyTime/sellTime');
+    const trigger = fs.readFileSync('src/lib/intraday-trigger.ts', 'utf8');
+    check(trigger.includes('sellTime') && trigger.includes('trigger.barDate.match'),
+      'buildIntradayClosePatch 从触发 barDate 写 sellTime（止盈止损/动态离场/隔夜清仓共用）');
+    const mon = fs.readFileSync('src/hooks/useIntradayMonitor.ts', 'utf8');
+    check((mon.match(/buyTime:/g) ?? []).length >= 2,
+      '买入端两处写 buyTime：隔夜链路(dec.at) + 通用 evaluateIntradayEntry(dec.barDate，内部按 entryStyle 覆盖 instant/intraday_limit)');
+    check(mon.includes('normalizeTimeKey(dec.at)') && mon.includes('normalizeTimeKey(dec.barDate)'),
+      '买入时刻经 normalizeTimeKey 归一化，非时刻值（quote）留空');
+    const rec = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+    check(rec.includes("buyTime: planIncomplete ? null : (rec.trade.buyTime ?? null)") &&
+      rec.includes("sellTime: planIncomplete ? null : (rec.trade.sellTime ?? null)"),
+      '日K兜底结算不新写时间：保留盘中已写值，纯日K记录保持空，残缺计划清空');
+    const sim = fs.readFileSync('src/lib/winrate-sim.ts', 'utf8');
+    check(!sim.includes('buyTime:') && !sim.includes('sellTime:'),
+      '日K引擎 simulateTrade/cloneTrade 不产生任何时间字段');
+  }
+
+  section('时间写入 TW2：normalizeTimeKey 归一化各种时刻格式');
+  {
+    check(normalizeTimeKey('09:45') === '09:45', 'HH:mm');
+    check(normalizeTimeKey('09:45:00') === '09:45', 'HH:mm:ss');
+    check(normalizeTimeKey('T09:45:00') === '09:45', 'T 前缀');
+    check(normalizeTimeKey('2026-12-07 09:45:00') === '09:45', '日期时间串');
+    check(normalizeTimeKey('0945') === '09:45', '4位纯数字');
+    check(normalizeTimeKey('quote') === '' && normalizeTimeKey(null) === '' && normalizeTimeKey('') === '',
+      '非时刻值/空值 → 空串（分时图不画）');
   }
 }
 
@@ -4817,6 +4931,7 @@ async function main() {
   runTradeMarkersAssertion();
   runIntradayMarkersAssertion();
   runIntradayDateNormalizeAssertion();
+  runTradeMarkerGlobalAssertion();
   runPlaceholderReconcileAssertion();
   runWinRateSafetyAssertion();
   runStorageWriteFailureAssertion();

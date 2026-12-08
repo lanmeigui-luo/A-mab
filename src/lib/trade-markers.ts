@@ -10,6 +10,10 @@ export interface TradeMarkerInput {
   buyPrice?: number | null;
   sellDate?: string | null;
   sellPrice?: number | null;
+  /** 盘中监控触发的买入时刻 HH:mm（日K兜底为空） */
+  buyTime?: string | null;
+  /** 盘中监控触发的卖出时刻 HH:mm（日K兜底为空） */
+  sellTime?: string | null;
 }
 
 /** 传参链上的买卖点数据（App/StockDetail/KlineChart 共用同一形状） */
@@ -85,19 +89,40 @@ export interface IntradayTradeMarker {
   kind: 'buy' | 'sell';
   date: string;
   price: number;
+  /** 精确时刻 HH:mm（盘中监控触发写入） */
+  time: string;
   tooltip: string;
 }
 
 /**
- * 分时图买卖标记：按【分时图日期】与记录的 buyDate/sellDate 匹配。
+ * 时刻归一化 → 'HH:mm'。支持 "09:45" / "09:45:00" / "T09:45:00" / "2026-12-07 09:45:00" / "0945"。
+ * 无法识别返回 ''（日K兜底记录没有时间 → 分时图不画）。
+ */
+export function normalizeTimeKey(value: string | null | undefined): string {
+  if (!value) return '';
+  const s = String(value).trim();
+  // 日期时间串：取日期后面的 HH:mm
+  const dt = s.match(/(?:[T ])(\d{1,2}):(\d{2})(?::\d{2})?/);
+  if (dt) return `${dt[1].padStart(2, '0')}:${dt[2]}`;
+  // T09:45:00 / 09:45 / 09:45:00
+  const bare = s.replace(/^[Tt]/, '').match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (bare) return `${bare[1].padStart(2, '0')}:${bare[2]}`;
+  // 0945（4位纯数字）
+  const digits = s.match(/^(\d{2})(\d{2})$/);
+  if (digits) return `${digits[1]}:${digits[2]}`;
+  return '';
+}
+
+/**
+ * 分时图买卖标记（同花顺式精确打点）。
  *
- * 2026-12-07 评估：TradeRecord 只有 buyDate/sellDate（YYYY-MM-DD），没有精确到分钟的
- * buyTime/sellTime；MinuteRow.time 只有 HHMM 且分时数据只拉当天。因此无法把成交点
- * 对齐到某一分钟，改为「贯穿全天的价格水平虚线 + 右侧 B/S 标签」（用户授权方案）。
+ * 规则（2026-12-08 用户最终拍板）：
+ * - 分时图日期 == buyDate 且记录有 buyTime → 在该时刻 X 轴 + 成交价 Y 轴画 B；
+ * - 分时图日期 == sellDate 且记录有 sellTime → 画 S；
+ * - 无 buyTime/sellTime（日K兜底结算）→ 什么都不画（绝不造假、不画水平虚线）；
+ * - 历史老记录没有时间字段 → 分时图不画，但日K图仍按日期画（matchTradeMarkers）。
  *
- * - intradayDate 来自 MinuteResponse.date（分时接口自带日期字段）；
- * - 只有日期匹配的一侧才画；都不匹配返回空数组；
- * - 价格非法/缺失跳过，不报错。
+ * intradayDate 来自 MinuteResponse.date（腾讯 8 位格式，normalizeDateKey 已统一）。
  */
 export function matchIntradayTradeMarkers(
   intradayDate: string | null | undefined,
@@ -105,15 +130,72 @@ export function matchIntradayTradeMarkers(
 ): IntradayTradeMarker[] {
   if (!intradayDate || !trade) return [];
   const out: IntradayTradeMarker[] = [];
-  const add = (kind: 'buy' | 'sell', date: string | null | undefined, price: number | null | undefined) => {
+  const add = (kind: 'buy' | 'sell', date: string | null | undefined, price: number | null | undefined, rawTime: string | null | undefined) => {
     if (!date || sameDate(date, intradayDate) === false) return;
     if (price == null || !Number.isFinite(price) || price <= 0) return;
+    // 【硬门槛】没有精确时刻一律不画：日K兜底产生的记录分时图保持干净
+    const time = normalizeTimeKey(rawTime);
+    if (!time) return;
     out.push({
-      kind, date, price,
-      tooltip: `${kind === 'buy' ? '买入' : '卖出'} ${date} · ¥${price.toFixed(2)}（当日成交价，无分钟时点）`,
+      kind, date, price, time,
+      tooltip: `${kind === 'buy' ? '买入' : '卖出'} ${date} ${time} · ¥${price.toFixed(2)}`,
     });
   };
-  add('buy', trade.buyDate, trade.buyPrice);
-  add('sell', trade.sellDate, trade.sellPrice);
+  add('buy', trade.buyDate, trade.buyPrice, trade.buyTime);
+  add('sell', trade.sellDate, trade.sellPrice, trade.sellTime);
   return out;
+}
+
+/**
+ * 全局匹配：按股票代码在全量交易记录里找【最近一次】有实际买卖的记录，生成标记。
+ * 用于 StockDetail 打开任意个股 K 线时自动带标记——不依赖外部传参、翻页不丢。
+ *
+ * - fullCode 形如 'sh600120' / 'sz000001' / 'bj920000'，也兼容纯 6 位 code；
+ * - 只认有 buyPrice>0 的记录（占位/未买入不画）；
+ * - 「最近一次」按该记录的有效日排序：sellDate ?? buyDate ?? date，取最大者；
+ * - 找不到返回 null（调用方不画标记）。
+ *
+ * 纯函数、零依赖、无 @/ 别名，可进 tsconfig.test.json。
+ */
+export interface MarkersRecordLike {
+  code: string;
+  date: string;
+  trade: {
+    buyDate?: string | null;
+    buyPrice?: number | null;
+    sellDate?: string | null;
+    sellPrice?: number | null;
+    buyTime?: string | null;
+    sellTime?: string | null;
+  };
+}
+
+export function findLatestTradeMarkers(
+  records: readonly MarkersRecordLike[] | null | undefined,
+  fullCode: string | null | undefined,
+): TradeMarkers | null {
+  if (!Array.isArray(records) || !fullCode) return null;
+  // fullCode 前两位是交易所前缀（sh/sz/bj），取后 6 位；纯 6 位直接用。
+  const code = /^(sh|sz|bj)\d{6}$/i.test(fullCode) ? fullCode.slice(2) : fullCode;
+  let latest: MarkersRecordLike | null = null;
+  let latestDay = '';
+  for (const r of records) {
+    if (!r || r.code !== code) continue;
+    if (r.trade?.buyPrice == null || !Number.isFinite(r.trade.buyPrice) || r.trade.buyPrice <= 0) continue;
+    const day = normalizeDateKey(r.trade.sellDate ?? r.trade.buyDate ?? r.date);
+    if (!day) continue;
+    if (latest == null || day >= latestDay) {
+      latest = r;
+      latestDay = day;
+    }
+  }
+  if (!latest) return null;
+  return {
+    buyDate: latest.trade.buyDate,
+    buyPrice: latest.trade.buyPrice,
+    sellDate: latest.trade.sellDate,
+    sellPrice: latest.trade.sellPrice,
+    buyTime: latest.trade.buyTime,
+    sellTime: latest.trade.sellTime,
+  };
 }

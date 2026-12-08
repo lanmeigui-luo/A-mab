@@ -214,6 +214,11 @@ export function buildIntradayClosePatch(
     anomalies.push('ma_breakdown_intraday');
   }
 
+  // 【2026-12-08 分时精确打点】盘中监控触发 → 写入卖出时刻 HH:mm（日K兜底不写此字段）。
+  // barDate 形如 "2026-12-07 09:45:00" / "2026-12-07T09:45:00"，取时间部分。
+  const tm = trigger.barDate.match(/(?:[T ])(\d{1,2}):(\d{2})/);
+  const sellTime = tm ? `${tm[1].padStart(2, '0')}:${tm[2]}` : null;
+
   return {
     // 【洗白】1min 实时判定成功 = 成交清晰：恢复计入分母、清旧规则失效说明、
     // 升级规则版本、剔除历史歧义/未成交类 anomaly（详见 src/lib/intraday-cleanup.ts）。
@@ -221,6 +226,7 @@ export function buildIntradayClosePatch(
     sellReason: trigger.reason,
     sellPrice,
     sellDate,
+    sellTime,
     returnPct,
     holdDays,
     status: 'closed',

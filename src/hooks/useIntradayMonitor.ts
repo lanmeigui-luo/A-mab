@@ -56,6 +56,7 @@ import {
   type EntryPlan,
 } from '../lib/winrate-minute';
 import { canSellToday, type WinRateRecord } from '../domain/winrate';
+import { normalizeTimeKey } from '../lib/trade-markers';
 import { getEntryTimeWindow } from '../domain/winrate-config';
 import { normalizeTradePlanHierarchy } from '../lib/plan-normalize';
 import {
@@ -351,6 +352,8 @@ async function processCode(
             ...intradayCleanupFields(r),
             buyDate: today,
             buyPrice: dec.buyPrice,
+            // 【2026-12-08】盘中买入时刻（日K兜底不写）；at='quote' 无精确时刻则留空
+            buyTime: normalizeTimeKey(dec.at) || null,
             status: 'open',
             monitorBought: true,
             entrySource: 'intraday',
@@ -388,6 +391,8 @@ async function processCode(
           ...intradayCleanupFields(r),
           buyDate: today,
           buyPrice: dec.buyPrice,
+          // 【2026-12-08】盘中买入时刻（分钟 bar.date → HH:mm；日K兜底不写）
+          buyTime: normalizeTimeKey(dec.barDate) || null,
           status: 'open',
           monitorBought: true,
           entrySource: 'intraday',

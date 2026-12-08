@@ -11,7 +11,7 @@ function localDateStr(d = new Date()): string {
 }
 import { marketApi, type EvalResponse } from '@/services/market';
 import { KlineChart, type SubIndicator } from '@/components/KlineChart';
-import type { TradeMarkers } from '@/lib/trade-markers';
+import { findLatestTradeMarkers, type TradeMarkers } from '@/lib/trade-markers';
 import { DeepAnalysis } from '@/components/DeepAnalysis';
 import type { Quote, QuoteResponse, MinuteResponse, KlineResponse } from '@/domain/types';
 import type { useWatchList } from '@/hooks/useWatchList';
@@ -254,6 +254,13 @@ export function StockDetail({ fullCode, name, quote, resp, watchList, onToast, n
     () => filterWinRateRecords(wr.records, { code: stockCode, excludeAnomaly: true }),
     [wr.records, stockCode],
   );
+  // 【2026-12-08 全局标记】按 fullCode 从全量记录自动找最近一次真实买卖，不依赖外部传参、
+  // 翻页自动跟随（fullCode 变化即重算）。外部 tradeMarkers 仅作兜底（极少数 code 格式特殊情况）。
+  const autoTradeMarkers = useMemo(
+    () => findLatestTradeMarkers(wr.records, fullCode),
+    [wr.records, fullCode],
+  );
+  const effectiveTradeMarkers = autoTradeMarkers ?? tradeMarkers;
   const stockStats = useMemo(
     () => computeWinRateStats(wr.records, { code: stockCode, excludeAnomaly: true }),
     [wr.records, stockCode],
@@ -444,7 +451,7 @@ export function StockDetail({ fullCode, name, quote, resp, watchList, onToast, n
             overridePlan={overridePlan}
             showPlan={showPlan}
             signals={signals}
-            tradeMarkers={tradeMarkers}
+            tradeMarkers={effectiveTradeMarkers}
           />
         )}
 

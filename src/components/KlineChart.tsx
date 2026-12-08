@@ -103,10 +103,10 @@ const PLAN_COLORS = {
   stop: '#2563eb',
   target: '#7c3aed',
 };
-/** 实际成交买卖点配色：买入=蓝绿、卖出=橙红，与均线(金/蓝/紫/青)和战法线(金/蓝/紫)区分 */
+/** 实际成交买卖点配色（同花顺风格）：买入=绿色 B、卖出=红色 S；与均线(金/蓝/紫/青)区分 */
 const TRADE_MARKER_COLORS = {
-  buy: '#0891b2',   // 青蓝（B）
-  sell: '#ea580c',  // 橙红（S）
+  buy: '#16a34a',   // 绿色（B）
+  sell: '#dc2626',  // 红色（S）
 };
 
 /** 分时均价线配色 */
@@ -172,7 +172,7 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
           lo = Math.min(lo, p);
         }
       }
-      // 【2026-12-07】分时 B/S：当日成交价纳入纵轴范围，避免水平线画到画布外
+      // 【2026-12-08】分时 B/S 精确打点：成交价纳入纵轴范围，避免标记画到画布外
       const intradayMarkers = matchIntradayTradeMarkers(intradayDate, tradeMarkers);
       for (const m of intradayMarkers) {
         hi = Math.max(hi, m.price);
@@ -298,16 +298,19 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
         subTop,
         subBottom,
         planLines,
-        // 分时 B/S：价格水平线 y 坐标 + 右侧标签（trade 里无分钟时点，无法对齐到某分钟）
-        markers: intradayMarkers.map((m) => ({
-          kind: m.kind,
-          x: W - PAD_R - 12,
-          priceY: y(m.price),
-          iconY: y(m.price),
-          color: m.kind === 'buy' ? TRADE_MARKER_COLORS.buy : TRADE_MARKER_COLORS.sell,
-          label: m.kind === 'buy' ? 'B' : 'S',
-          tooltip: m.tooltip,
-        })),
+        // 分时 B/S 精确打点：时刻 → X 槽位，成交价 → Y 坐标（同花顺式，无时间则不画）
+        markers: intradayMarkers.map((m) => {
+          const sl = intradaySlot(m.time);
+          return {
+            kind: m.kind,
+            x: sl != null ? intradaySlotX(sl) : W - PAD_R - 12, // 时刻非法时的兜底（正常已被 normalizeTimeKey 拦掉）
+            priceY: y(m.price),
+            iconY: m.kind === 'buy' ? y(m.price) + 15 : y(m.price) - 15, // B 在价格点下方、S 在上方
+            color: m.kind === 'buy' ? TRADE_MARKER_COLORS.buy : TRADE_MARKER_COLORS.sell,
+            label: m.kind === 'buy' ? 'B' : 'S',
+            tooltip: m.tooltip,
+          };
+        }),
         stats,
         lastX,
         intraday,
@@ -634,33 +637,51 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
           </g>
         ))}
 
-        {/* —— 分时 B/S：当日成交价水平虚线 + 右侧标签（trade 无分钟时点，无法对齐到某分钟）—— */}
+        {/* —— 分时 B/S：精确打点（时刻 → X，成交价 → Y），无时间字段则 matchIntradayTradeMarkers 返回空 —— */}
         {view.isIntraday && view.markers.map((m, i) => (
           <g key={'itm' + i}>
             <title>{m.tooltip}</title>
-            <line x1={PAD_L} y1={m.priceY} x2={W - PAD_R - 20} y2={m.priceY}
-              stroke={m.color} strokeWidth="1.4" strokeDasharray="7 4" opacity="0.95" />
-            <circle cx={m.x} cy={m.iconY} r="9" fill={m.color} style={{ cursor: 'help' }} />
-            <text x={m.x} y={m.iconY + 3.6} fontSize="11" fill="#ffffff"
+            {/* 从价格点指向图标的细引导线（同花顺式，只连该时刻，不贯穿全天） */}
+            <line x1={m.x} y1={m.priceY} x2={m.x} y2={m.iconY}
+              stroke={m.color} strokeWidth="1.2" opacity="0.8" />
+            {/* 成交价点 */}
+            <circle cx={m.x} cy={m.priceY} r="2.6" fill={m.color} />
+            {/* B/S 图标 */}
+            <circle cx={m.x} cy={m.iconY} r="8.5" fill={m.color} opacity="0.95" style={{ cursor: 'help' }} />
+            <text x={m.x} y={m.iconY + 3.4} fontSize="10.5" fill="#ffffff"
               textAnchor="middle" fontWeight="700" style={{ pointerEvents: 'none' }}>
               {m.label}
             </text>
           </g>
         ))}
 
-        {/* —— 实际成交买卖点 B/S（交易明细点开时，日K）—— */}
+        {/* —— 日K B/S（同花顺风格）：B 在当根 K 线 low 下方绿色向上箭头、S 在 high 上方红色向下箭头 —— */}
         {!view.isIntraday && view.markers.map((m, i) => (
           <g key={'tm' + i}>
             <title>{m.tooltip}</title>
-            {/* 成交价短横线（画在真实价格位置，便于对照 K 线） */}
-            <line x1={m.x - 9} y1={m.priceY} x2={m.x + 9} y2={m.priceY}
-              stroke={m.color} strokeWidth="1.8" opacity="0.9" />
-            {/* B/S 圆形图标：B 在 K 线下方、S 在上方 */}
-            <circle cx={m.x} cy={m.iconY} r="9" fill={m.color} opacity="0.95" style={{ cursor: 'help' }} />
-            <text x={m.x} y={m.iconY + 3.6} fontSize="11" fill="#ffffff"
-              textAnchor="middle" fontWeight="700" style={{ pointerEvents: 'none' }}>
-              {m.label}
-            </text>
+            {m.kind === 'buy' ? (
+              /* 绿色向上箭头 + B：顶点贴 low，箭头朝上 */
+              <g>
+                <polygon
+                  points={`${m.x},${m.iconY - 4} ${m.x - 6},${m.iconY + 5} ${m.x + 6},${m.iconY + 5}`}
+                  fill={m.color}
+                  style={{ cursor: 'help' }}
+                />
+                <text x={m.x} y={m.iconY + 3.2} fontSize="9" fill="#ffffff"
+                  textAnchor="middle" fontWeight="800" style={{ pointerEvents: 'none' }}>B</text>
+              </g>
+            ) : (
+              /* 红色向下箭头 + S：顶点贴 high，箭头朝下 */
+              <g>
+                <polygon
+                  points={`${m.x},${m.iconY + 4} ${m.x - 6},${m.iconY - 5} ${m.x + 6},${m.iconY - 5}`}
+                  fill={m.color}
+                  style={{ cursor: 'help' }}
+                />
+                <text x={m.x} y={m.iconY + 2.6} fontSize="9" fill="#ffffff"
+                  textAnchor="middle" fontWeight="800" style={{ pointerEvents: 'none' }}>S</text>
+              </g>
+            )}
           </g>
         ))}
 
@@ -698,7 +719,7 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
             <span>
               <i style={{ background: TRADE_MARKER_COLORS.buy }} /> 实际买入B
               <i style={{ background: TRADE_MARKER_COLORS.sell }} /> 实际卖出S
-              <em style={{ fontStyle: 'normal', opacity: 0.7 }}>（当日成交价水平线，无分钟时点）</em>
+              <em style={{ fontStyle: 'normal', opacity: 0.7 }}>（盘中精确打点；日K兜底买卖无时点则不显示）</em>
             </span>
           )}
         </div>
