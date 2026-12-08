@@ -9,6 +9,10 @@ import { normalizeKey, searchStocks, highlightSegments, type StockHit } from '@/
 import { STOCK_ROWS, stockOf } from '@/lib/stock-index';
 import { marketApi } from '@/services/market';
 import { addedAtToDate, resolveAddedPrice, addedReturnPct, formatAddedReturn } from '@/lib/watch-added-price';
+import {
+  sortWatchRows, nextWatchSort, watchSortArrow, DEFAULT_WATCH_SORT,
+  type WatchSortKey, type WatchSortState,
+} from '@/lib/watchlist-sort';
 
 interface Props {
   items: WatchItem[];
@@ -44,6 +48,9 @@ export function WatchList({ items, resp, error, onAdd, onBackfill, onRemove, onO
   const comboRef = useRef<HTMLDivElement | null>(null);
   const [dropUp, setDropUp] = useState(false);
   const [listMaxH, setListMaxH] = useState(344);
+  /** 表头排序状态：默认加入日期降序；点击三态循环（desc→asc→default） */
+  const [sortState, setSortState] = useState<WatchSortState>(DEFAULT_WATCH_SORT);
+  const onSortClick = (key: WatchSortKey) => setSortState((prev) => nextWatchSort(prev, key));
 
   const byCode = useMemo(() => {
     const m = new Map<string, Quote>();
@@ -88,8 +95,15 @@ export function WatchList({ items, resp, error, onAdd, onBackfill, onRemove, onO
   }, [items, onBackfill]);
 
   const rows = useMemo(() => {
-    const list = items
-      .map((it) => ({ item: it, quote: byCode.get(it.fullCode) }))
+    // ① 先按搜索关键字过滤（拼音/代码/名称），排序只作用于过滤后的结果
+    const filtered = items
+      .map((it) => ({
+        item: it,
+        quote: byCode.get(it.fullCode),
+        fullCode: it.fullCode,
+        addedAt: it.addedAt,
+        addedPrice: it.addedPrice,
+      }))
       .filter(({ item, quote }) => {
         if (!keyword) return true;
         const k = normalizeKey(keyword);
@@ -100,9 +114,9 @@ export function WatchList({ items, resp, error, onAdd, onBackfill, onRemove, onO
         const row = stockOf(item.code);
         return !!row && (row.ini.includes(k) || row.py.includes(k));
       });
-    // 默认按涨跌幅降序；无行情的排在末尾
-    return list.sort((a, b) => (b.quote?.changePct ?? -Infinity) - (a.quote?.changePct ?? -Infinity));
-  }, [items, byCode, keyword]);
+    // ② 排序：默认加入日期降序；点击表头切换三态。空值恒末尾、确定性（纯函数，见 watchlist-sort.ts）
+    return sortWatchRows(filtered, sortState);
+  }, [items, byCode, keyword, sortState]);
 
   /** 联想候选：本地字典匹配，最多 10 条；中文输入法合成期间不查，避免拼音过程抖动 */
   const hits = useMemo<StockHit[]>(() => {
@@ -288,17 +302,54 @@ export function WatchList({ items, resp, error, onAdd, onBackfill, onRemove, onO
           <table className="table table-watch">
             <thead>
               <tr>
-                <th>代码</th>
+                {/* 【2026-12-08】列顺序：加入日期→名称→代码→现价→加入后涨幅→涨跌幅→涨跌额→换手率→量比→成交额→状态→操作 */}
+                {/* 可排序列带 sortable class + 箭头；名称/代码/量比/状态/操作不可排 */}
+                <th
+                  className={'mono sortable' + (sortState.key === 'addedAt' ? ' sorted' : '')}
+                  onClick={() => onSortClick('addedAt')}
+                  title="点击排序：降序→升序→默认（加入日期降序）"
+                >
+                  加入日期 <span className="sort-arrow">{watchSortArrow(sortState, 'addedAt')}</span>
+                </th>
                 <th>名称</th>
-                <th className="num">现价</th>
-                {/* 【2026-12-02】新列放在现价之后，与数字列聚在一起，不插在代码/名称中间 */}
-                <th className="mono">加入日期</th>
-                <th className="num">加入后涨幅</th>
-                <th className="num">涨跌幅</th>
+                <th>代码</th>
+                <th
+                  className={'num sortable' + (sortState.key === 'price' ? ' sorted' : '')}
+                  onClick={() => onSortClick('price')}
+                  title="点击排序：降序→升序→默认"
+                >
+                  现价 <span className="sort-arrow">{watchSortArrow(sortState, 'price')}</span>
+                </th>
+                <th
+                  className={'num sortable' + (sortState.key === 'addedReturn' ? ' sorted' : '')}
+                  onClick={() => onSortClick('addedReturn')}
+                  title="点击排序：降序→升序→默认"
+                >
+                  加入后涨幅 <span className="sort-arrow">{watchSortArrow(sortState, 'addedReturn')}</span>
+                </th>
+                <th
+                  className={'num sortable' + (sortState.key === 'changePct' ? ' sorted' : '')}
+                  onClick={() => onSortClick('changePct')}
+                  title="点击排序：降序→升序→默认"
+                >
+                  涨跌幅 <span className="sort-arrow">{watchSortArrow(sortState, 'changePct')}</span>
+                </th>
                 <th className="num">涨跌额</th>
-                <th className="num">换手率</th>
+                <th
+                  className={'num sortable' + (sortState.key === 'turnoverRate' ? ' sorted' : '')}
+                  onClick={() => onSortClick('turnoverRate')}
+                  title="点击排序：降序→升序→默认"
+                >
+                  换手率 <span className="sort-arrow">{watchSortArrow(sortState, 'turnoverRate')}</span>
+                </th>
                 <th className="num">量比</th>
-                <th className="num">成交额</th>
+                <th
+                  className={'num sortable' + (sortState.key === 'amountWan' ? ' sorted' : '')}
+                  onClick={() => onSortClick('amountWan')}
+                  title="点击排序：降序→升序→默认"
+                >
+                  成交额 <span className="sort-arrow">{watchSortArrow(sortState, 'amountWan')}</span>
+                </th>
                 <th>状态</th>
                 <th>操作</th>
               </tr>
@@ -309,12 +360,13 @@ export function WatchList({ items, resp, error, onAdd, onBackfill, onRemove, onO
                 const color = changeColor(quote?.changePct ?? null);
                 return (
                   <tr key={item.code}>
-                    <td className="mono muted">{item.code}</td>
+                    {/* 顺序与表头严格对齐：加入日期→名称→代码→现价→加入后涨幅→涨跌幅→涨跌额→换手率→量比→成交额→状态→操作 */}
+                    <td className="mono muted">{addedAtToDate(item.addedAt) ?? DASH}</td>
                     <td>{quote?.name ?? item.name ?? DASH}</td>
+                    <td className="mono muted">{item.code}</td>
                     <td className="num mono" style={{ color }}>
                       {fmtNum(quote?.price ?? null)}
                     </td>
-                    <td className="mono muted">{addedAtToDate(item.addedAt) ?? DASH}</td>
                     <td className="num mono" style={{ color: changeColor(addedReturnPct(quote?.price, item.addedPrice)) }}>
                       {formatAddedReturn(addedReturnPct(quote?.price, item.addedPrice)) ?? DASH}
                     </td>

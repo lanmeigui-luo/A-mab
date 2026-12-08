@@ -135,6 +135,9 @@ import {
 import {
   classifyWriteError, describeWriteFailure, estimateUtf16KB,
 } from '../src/lib/winrate-storage';
+import {
+  sortWatchRows, nextWatchSort, watchSortArrow, watchSortValue, DEFAULT_WATCH_SORT,
+} from '../src/lib/watchlist-sort';
 
 // ───────── 断言工具 ─────────
 let passed = 0;
@@ -2302,6 +2305,129 @@ function runRecordDedupeAssertion() {
   }
 }
 
+// ───────── 自选股表头排序（2026-12-08） ─────────
+function runWatchListSortAssertion() {
+  const mk = (code: string, addedAt: number, price: number | null, changePct: number | null, turnoverRate: number | null, amountWan: number | null, addedPrice?: number) => ({
+    fullCode: 'sh' + code, addedAt, addedPrice,
+    quote: { price, changePct, turnoverRate, amountWan },
+  });
+  const rows = [
+    mk('600001', 1000, 10, 2, 3, 500, 9),     // 加入后涨幅 +11.1%
+    mk('600002', 3000, 20, -1, 8, 900, 22),    // 加入后涨幅 -9.1%
+    mk('600003', 2000, 15, 5, null, 700, 15),  // 换手率空值
+    mk('600004', 4000, null, 1, 4, null),       // 现价/成交额空值
+  ];
+
+  section('自选排序 WS1：默认加入日期降序（新加的票在最上）');
+  {
+    const out = sortWatchRows(rows, DEFAULT_WATCH_SORT);
+    check(out.map((r) => r.fullCode).join(',') === 'sh600004,sh600002,sh600003,sh600001',
+      `默认按 addedAt 降序（实际 ${out.map((r) => r.addedAt).join(',')}）`);
+    check(DEFAULT_WATCH_SORT.key === 'addedAt' && DEFAULT_WATCH_SORT.dir === 'default',
+      '默认状态 = 加入日期 + default');
+  }
+
+  section('自选排序 WS2：三态切换 desc→asc→default');
+  {
+    const s1 = nextWatchSort(DEFAULT_WATCH_SORT, 'price');
+    check(s1.key === 'price' && s1.dir === 'desc', '首次点击现价 → 降序');
+    const s2 = nextWatchSort(s1, 'price');
+    check(s2.key === 'price' && s2.dir === 'asc', '再点现价 → 升序');
+    const s3 = nextWatchSort(s2, 'price');
+    check(s3.key === 'addedAt' && s3.dir === 'default', '第三次点击 → 回到默认（加入日期降序）');
+    const other = nextWatchSort(s2, 'changePct');
+    check(other.key === 'changePct' && other.dir === 'desc', '点另一列 → 新列降序（非继承方向）');
+  }
+
+  section('自选排序 WS3：数值/百分比列升降序 + 空值恒最后');
+  {
+    const priceDesc = sortWatchRows(rows, { key: 'price', dir: 'desc' });
+    check(priceDesc[0].fullCode === 'sh600002' && priceDesc[3].fullCode === 'sh600004',
+      '现价降序：20 > 15 > 10，空价排最后');
+    const priceAsc = sortWatchRows(rows, { key: 'price', dir: 'asc' });
+    check(priceAsc[0].fullCode === 'sh600001' && priceAsc[3].fullCode === 'sh600004',
+      '现价升序：10 < 15 < 20，空价仍排最后（不随翻转到前面）');
+    const tpDesc = sortWatchRows(rows, { key: 'turnoverRate', dir: 'desc' });
+    check(tpDesc[0].fullCode === 'sh600002' && tpDesc[tpDesc.length - 1].fullCode === 'sh600003',
+      '换手率降序：8>4>3，空值(600003)排最后');
+    const tpAsc = sortWatchRows(rows, { key: 'turnoverRate', dir: 'asc' });
+    check(tpAsc[0].fullCode === 'sh600001' && tpAsc[tpAsc.length - 1].fullCode === 'sh600003',
+      '换手率升序：3<4<8，空值仍排最后');
+    const amtDesc = sortWatchRows(rows, { key: 'amountWan', dir: 'desc' });
+    check(amtDesc[0].fullCode === 'sh600002' && amtDesc[amtDesc.length - 1].fullCode === 'sh600004',
+      '成交额降序，空值排最后');
+  }
+
+  section('自选排序 WS4：加入后涨幅按百分比 / 涨跌幅排序');
+  {
+    const retDesc = sortWatchRows(rows, { key: 'addedReturn', dir: 'desc' });
+    check(retDesc[0].fullCode === 'sh600001' && retDesc[1].fullCode === 'sh600003' && retDesc[2].fullCode === 'sh600002',
+      '加入后涨幅降序：+11.1% > 0% > -9.1%（精确百分比计算）');
+    const chgDesc = sortWatchRows(rows, { key: 'changePct', dir: 'desc' });
+    check(chgDesc[0].fullCode === 'sh600003' && chgDesc[1].fullCode === 'sh600001',
+      '涨跌幅降序：5% > 2% > 1% > -1%');
+    check(watchSortValue(mk('600009', 1, 10, 1, 1, 1, 10), 'addedReturn') === 0,
+      '加入后涨幅=0 是有效数值（不是空值）');
+  }
+
+  section('自选排序 WS5：确定性（键值相等用 fullCode 兜底）');
+  {
+    const tie = [
+      mk('600010', 1000, 10, 1, 1, 100),
+      mk('600008', 2000, 10, 1, 1, 100),
+      mk('600009', 1500, 10, 1, 1, 100),
+    ];
+    const a = sortWatchRows(tie, { key: 'price', dir: 'desc' }).map((r) => r.fullCode).join(',');
+    const b = sortWatchRows([...tie].reverse(), { key: 'price', dir: 'desc' }).map((r) => r.fullCode).join(',');
+    check(a === b && a === 'sh600008,sh600009,sh600010',
+      `并列时按 fullCode 升序兜底，倒序输入结果一致（${a} / ${b}）`);
+    const orig = tie.map((r) => r.fullCode).join(',');
+    sortWatchRows(tie, { key: 'price', dir: 'desc' });
+    check(tie.map((r) => r.fullCode).join(',') === orig, '不修改原数组');
+  }
+
+  section('自选排序 WS6：箭头指示器 + 过滤后排序 + 代码/名称不可排（静态接线）');
+  {
+    check(watchSortArrow(DEFAULT_WATCH_SORT, 'addedAt') === '↓', '默认列显示 ↓');
+    check(watchSortArrow(DEFAULT_WATCH_SORT, 'price') === '', '非当前列无箭头');
+    check(watchSortArrow({ key: 'price', dir: 'desc' }, 'price') === '↓', '降序 ↓');
+    check(watchSortArrow({ key: 'price', dir: 'asc' }, 'price') === '↑', '升序 ↑');
+
+    const comp = fs.readFileSync('src/components/WatchList.tsx', 'utf8');
+    check(comp.includes("sortWatchRows(filtered, sortState)"), '排序作用于过滤后的结果（filtered）');
+    check(comp.includes("onClick={() => onSortClick('addedAt')}") &&
+      comp.includes("onClick={() => onSortClick('amountWan')}"),
+      '6 个可排序列都绑定表头点击');
+    // 名称/代码表头是纯 <th>名称</th> / <th>代码</th>，不含 sortable / onSortClick
+    check(/<th>名称<\/th>/.test(comp) && /<th>代码<\/th>/.test(comp),
+      '名称/代码列不可排序（无点击绑定）');
+    check((comp.match(/className=\{'[^']*sortable/g) ?? []).length === 6,
+      '恰好 6 个可排序列（加入日期/现价/加入后涨幅/涨跌幅/换手率/成交额）');
+    // 表头与数据列顺序一致：加入日期在最左，名称/代码紧随
+    const thead = comp.slice(comp.indexOf('<thead>'), comp.indexOf('</thead>'));
+    // 在 thead 段内按 headOrder 顺序逐个定位中文标题（标题只出现在 <th> 内容里，JSX 属性无中文）
+    const headOrder = ['加入日期', '名称', '代码', '现价', '加入后涨幅', '涨跌幅', '涨跌额', '换手率', '量比', '成交额', '状态', '操作'];
+    let cursor = -1;
+    let headOk = true;
+    const found: string[] = [];
+    for (const label of headOrder) {
+      const p = thead.indexOf(label, cursor + 1);
+      if (p <= cursor) { headOk = false; break; }
+      cursor = p;
+      found.push(label);
+    }
+    check(headOk, `表头列顺序符合要求（实际 ${found.join('→')}）`);
+    // 数据列关键锚点顺序（从 <tr> 行内找，避开 rows.map 的 key={item.code}）：
+    // 加入日期(addedAtToDate) < 名称(quote?.name) < 代码({item.code} 单元格)
+    const tbody = comp.slice(comp.indexOf('<tbody>'), comp.indexOf('</tbody>'));
+    const d1 = tbody.indexOf('addedAtToDate(item.addedAt)');
+    const d2 = tbody.indexOf('quote?.name ?? item.name ?? DASH');
+    const d3 = d1 >= 0 ? tbody.indexOf('{item.code}', d1) : -1;
+    check(d1 >= 0 && d2 > d1 && d3 > d2,
+      `数据列顺序与表头一致（加入日期→名称→代码，锚点 ${d1}/${d2}/${d3}）`);
+  }
+}
+
 function runIntradayCleanupAssertion() {
   section('盘中洗白 C1：旧歧义标签全部清除，统计口径恢复');
   {
@@ -3507,18 +3633,22 @@ function runWatchTableAlignmentAssertion() {
     const cells = [...firstTr.matchAll(/<td(?=[\s>])[^>]*>/g)].map((m) => m[0]);
     check(headers.length === 12 && cells.length === 12,
       `表头${headers.length}列 / 数据${cells.length}列 一致（应 12）`);
-    // 每列 className 的 num 标记必须一致（表头有 num ⇔ 数据有 num）
-    const numOf = (s: string) => /className="[^"]*\bnum\b/.test(s);
+    // 每列 className 的 num 标记必须一致（表头有 num ⇔ 数据有 num）。
+    // 【2026-12-08】表头排序改造后 className 有两种写法：双引号字面量 + 单引号表达式
+    // （className={'num sortable' + ...}），两种都要识别。
+    const numOf = (s: string) => /className=(?:"[^"]*|\{[^}]*)\bnum\b/.test(s);
     let mismatch = 0;
     for (let i = 0; i < Math.min(headers.length, cells.length); i++) {
       if (numOf(headers[i]) !== numOf(cells[i])) mismatch++;
     }
     check(mismatch === 0, `表头/数据 num 对齐标记一致（不一致 ${mismatch} 列）`);
-    // 加入日期/涨幅列位置：应在现价之后（索引 3/4），不在代码名称中间
-    check(/<th className="mono">加入日期<\/th>/.test(thead) && headers[3]?.includes('mono'),
-      '加入日期列在现价之后（索引3）且用 mono');
-    check(headers[4]?.includes('num') && /<th className="num">加入后涨幅<\/th>/.test(thead),
-      '加入后涨幅列在索引4且用 num');
+    // 【2026-12-08 新列序】加入日期列已移到最左（索引0）；加入后涨幅在索引4
+    check(headers[0]?.includes('mono') && headers[0]?.includes('sortable'),
+      '加入日期列在最左（索引0），mono + 可排序');
+    check(headers[3]?.includes('num') && headers[3]?.includes('sortable'),
+      '现价列在索引3，num + 可排序');
+    check(headers[4]?.includes('num') && headers[4]?.includes('sortable'),
+      '加入后涨幅列在索引4，num + 可排序');
   }
 
   section('对齐 A2：CSS 优先级修复（数字列右对齐真正生效）');
@@ -4929,6 +5059,7 @@ async function main() {
   runSnapshotCompletenessAssertion();
   runSnapshotCompletenessLogicAssertion();
   runRecordDedupeAssertion();
+  runWatchListSortAssertion();
   runIntradayCleanupAssertion();
   runPlaceholderLifecycleAssertion();
   runTradeConsistencyAssertion();

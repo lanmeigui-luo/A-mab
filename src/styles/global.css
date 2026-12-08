@@ -348,6 +348,27 @@ body {
   white-space: nowrap;
 }
 
+/* 【2026-12-08】自选股表头排序：可点击列给出指针 + hover 高亮，箭头指示器 */
+.table th.sortable {
+  cursor: pointer;
+  user-select: none;
+}
+.table th.sortable:hover {
+  color: #1d4ed8;
+  background: #eff6ff;
+}
+.table th.sorted {
+  color: #1d4ed8;
+}
+.sort-arrow {
+  display: inline-block;
+  min-width: 10px;
+  margin-left: 2px;
+  font-size: 13px;
+  font-weight: 800;
+  color: #1d4ed8;
+}
+
 .table td {
   padding: 10px 12px;
   border-bottom: 1px solid #f3f4f6;
