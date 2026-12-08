@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { BoardConsResponse, BoardRow, BoardStock, BoardType } from '@/domain/board';
 import { BOARD_TYPES } from '@/domain/board';
 import { marketApi } from '@/services/market';
@@ -37,13 +37,26 @@ function yuan(v: number | null): string {
 
 function BoardDetail({
   board,
+  boardList,
+  index,
+  onNavigate,
   onClose,
   onOpenKline,
 }: {
   board: BoardRow;
+  /** 当前（搜索+排序后）的完整板块列表，用于左右导航 */
+  boardList: BoardRow[];
+  /** 当前 board 在 boardList 中的索引 */
+  index: number;
+  /** 切换到指定索引的板块；BoardPage 更新 detail → board.label 变化 → 本组件 effect 重拉成分股 */
+  onNavigate: (index: number) => void;
   onClose: () => void;
   onOpenKline: (fullCode: string, name: string, nav?: NavContext | null) => void;
 }) {
+  const canPrev = index > 0;
+  const canNext = index >= 0 && index < boardList.length - 1;
+  const goPrev = () => { if (canPrev) onNavigate(index - 1); };
+  const goNext = () => { if (canNext) onNavigate(index + 1); };
   const [resp, setResp] = useState<BoardConsResponse | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -53,6 +66,9 @@ function BoardDetail({
     let alive = true;
     setLoading(true);
     setErr(null);
+    // 【2026-12-08 板块导航】切换板块时重置深度分析弹窗与旧成分股，避免短暂显示上一板块数据
+    setDeepOpen(false);
+    setResp(null);
     marketApi
       .boardCons(board.label)
       .then((r) => alive && setResp(r))
@@ -202,6 +218,29 @@ function BoardDetail({
         </section>
       </div>
 
+      {/* 【2026-12-08】左右悬浮导航箭头：放在 drawer 外，避免 overflow-y:auto 裁切；
+          点击切换板块 → onNavigate → BoardPage 更新 detail → board.label 变化 → 上方 effect 重拉成分股 */}
+      <div className="board-nav-layer">
+        <button
+          className="nav-arrow nav-prev"
+          onClick={(e) => { e.stopPropagation(); goPrev(); }}
+          disabled={!canPrev}
+          title={`上一板块（${Math.max(index, 1)}/${boardList.length}）`}
+          aria-label="上一板块"
+        >
+          ◀
+        </button>
+        <button
+          className="nav-arrow nav-next"
+          onClick={(e) => { e.stopPropagation(); goNext(); }}
+          disabled={!canNext}
+          title={`下一板块（${index + 1}/${boardList.length}）`}
+          aria-label="下一板块"
+        >
+          ▶
+        </button>
+      </div>
+
       {deepOpen && (
         <DeepAnalysis
           kind="board"
@@ -257,6 +296,15 @@ export function BoardPage({
   }, [list, keyword, sort, desc]);
 
   const rowByLabel = useMemo(() => new Map(rows.map((b) => [b.label, b])), [rows]);
+  // 【2026-12-08 板块详情导航】当前详情板块在排序后列表中的索引（按 label 派生，避免筛选/排序变化后 detail 引用过期）
+  const detailIndex = detail ? rows.findIndex((b) => b.label === detail.label) : -1;
+  const navigateDetail = useCallback(
+    (nextIndex: number) => {
+      const target = rows[nextIndex];
+      if (target) setDetail(target);
+    },
+    [rows],
+  );
   // 【P1】无数据板块不进 treemap（列表模式仍保留并标注）
   const heatRows = useMemo(() => rows.filter((b) => !isBoardDataMissing(b)), [rows]);
   const cells = useMemo(
@@ -442,7 +490,14 @@ export function BoardPage({
       </div>
 
       {detail && (
-        <BoardDetail board={detail} onClose={() => setDetail(null)} onOpenKline={onOpenKline} />
+        <BoardDetail
+          board={detail}
+          boardList={rows}
+          index={detailIndex}
+          onNavigate={navigateDetail}
+          onClose={() => setDetail(null)}
+          onOpenKline={onOpenKline}
+        />
       )}
     </section>
   );

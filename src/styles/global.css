@@ -446,10 +446,12 @@ body {
   display: flex;
   justify-content: flex-end;
   z-index: 50;
+  /* 板块详情抽屉宽度（供左右悬浮导航箭头定位复用） */
+  --board-drawer-w: min(1000px, 96vw);
 }
 
 .drawer {
-  width: min(1000px, 96vw);
+  width: var(--board-drawer-w);
   height: 100%;
   background: var(--bg);
   overflow-y: auto;
@@ -628,6 +630,27 @@ body {
 .nav-arrow:disabled { opacity: 0.3; cursor: default; }
 .nav-prev { left: -52px; }
 .nav-next { right: -52px; }
+/* 板块详情左右悬浮导航：放在 drawer 外（drawer 有 overflow-y:auto 会裁外挂元素），
+   fixed 定位贴抽屉左右边缘、垂直居中；z-index 高于遮罩(50)但低于抽屉内容交互层。 */
+.board-nav-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none; /* 只有箭头本身可点，不挡遮罩关闭 */
+  z-index: 60;
+}
+.board-nav-layer .nav-arrow {
+  position: fixed;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: auto;
+  z-index: 61;
+}
+.board-nav-layer .nav-prev {
+  left: calc(100% - var(--board-drawer-w, min(1000px, 96vw)) - 52px);
+}
+.board-nav-layer .nav-next {
+  right: 12px;
+}
 /* 面板箭头层：fixed 定位但 right 由面板 width state 驱动，随伸缩移动、随组件卸载消失。
    .detail-panel 有 overflow-y:auto（另一轴 visible 会被算成 auto），箭头必须放在 aside 外，否则被裁。 */
 .panel-nav-layer {

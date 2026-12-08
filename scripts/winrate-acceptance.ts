@@ -4668,6 +4668,62 @@ function runBoardHeatAssertion() {
   }
 }
 
+// ───────── 板块详情左右导航（2026-12-08） ─────────
+function runBoardNavAssertion() {
+  section('板块导航 BN1：边界判定纯逻辑（首禁用左 / 尾禁用右 / 中间双向可用）');
+  {
+    // 与 BoardDetail 中 canPrev/canNext 同口径，独立复算验证边界
+    const canPrev = (i: number) => i > 0;
+    const canNext = (i: number, n: number) => i >= 0 && i < n - 1;
+    check(!canPrev(0) && canNext(0, 3), '首个板块：左禁用、右可用');
+    check(canPrev(2) && !canNext(2, 3), '末尾板块：左可用、右禁用');
+    check(canPrev(1) && canNext(1, 3), '中间板块：左右都可用');
+    check(!canPrev(-1) && !canNext(-1, 3), '索引 -1（详情板块被筛掉）：左右都禁用');
+    check(!canPrev(0) && !canNext(0, 1), '只有一个板块：左右都禁用');
+  }
+
+  section('板块导航 BN2：状态提升与上下文传递（BoardPage → BoardDetail）');
+  {
+    const page = fs.readFileSync('src/components/BoardPage.tsx', 'utf8');
+    check(page.includes('boardList: BoardRow[]') && page.includes('index: number') &&
+      page.includes('onNavigate: (index: number) => void'),
+      'BoardDetail Props 含完整列表 / 当前索引 / onNavigate 回调');
+    check(page.includes('const detailIndex = detail ? rows.findIndex((b) => b.label === detail.label) : -1'),
+      '索引按 label 从排序后 rows 派生（筛选/排序变化不失效）');
+    check(page.includes('boardList={rows}') && page.includes('index={detailIndex}') &&
+      page.includes('onNavigate={navigateDetail}'),
+      'BoardPage 把完整列表/索引/回调传给 BoardDetail');
+    check(page.includes('const target = rows[nextIndex]') && page.includes('if (target) setDetail(target)'),
+      'onNavigate 更新 detail → 触发重拉');
+    check((page.match(/setDetail\(b\)/g) ?? []).length >= 2,
+      '色块点击(热力图) + 列表行点击两处入口仍可打开详情');
+  }
+
+  section('板块导航 BN3：切换后成分股重新拉取 + 悬浮箭头 UI');
+  {
+    const page = fs.readFileSync('src/components/BoardPage.tsx', 'utf8');
+    // 成分股 effect 依赖 board.label：切换 detail → board.label 变化 → 重拉
+    check(page.includes('.boardCons(board.label)') && page.includes('}, [board.label]);'),
+      '成分股 effect 依赖 board.label（切换板块自动重拉）');
+    check(page.includes('setResp(null)') && page.includes('setDeepOpen(false)'),
+      '切换时清旧成分股 + 关旧深度分析，避免短暂显示上一板块数据');
+    // 悬浮箭头：绝对/fixed 定位、圆形、首禁用
+    check(page.includes('className="board-nav-layer"') && page.includes('className="nav-arrow nav-prev"') &&
+      page.includes('className="nav-arrow nav-next"'),
+      '左右两个导航箭头渲染');
+    check(page.includes('disabled={!canPrev}') && page.includes('disabled={!canNext}'),
+      '首/尾箭头置灰禁用');
+    check(page.includes('onClick={(e) => { e.stopPropagation(); goPrev(); }') &&
+      page.includes('onClick={(e) => { e.stopPropagation(); goNext(); }'),
+      '箭头点击阻止冒泡（不误触遮罩关闭）');
+    const css = fs.readFileSync('src/styles/global.css', 'utf8');
+    check(css.includes('.board-nav-layer') && css.includes('pointer-events: none'),
+      '导航层 pointer-events:none，只有箭头可点，不挡表格/遮罩');
+    check(/\.board-nav-layer \.nav-arrow[\s\S]*?position:\s*fixed/.test(css),
+      '箭头 fixed 定位（drawer 有 overflow-y:auto，放外层避免被裁）');
+  }
+}
+
 
 function runCloseout2Assertion() {
   section('收口2 G1：成交额升序权重随方向反转（max-amount+1）');
@@ -5097,6 +5153,7 @@ async function main() {
   runStorageWriteFailureAssertion();
   runPlanHardGateAssertion();
   runBoardHeatAssertion();
+  runBoardNavAssertion();
   runFinalCloseoutAssertion();
   runCloseout2Assertion();
   runAdaptiveAssertion();
