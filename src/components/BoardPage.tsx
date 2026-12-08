@@ -218,7 +218,7 @@ function BoardDetail({
         </section>
       </div>
 
-      {/* 【2026-12-08】左右悬浮导航箭头：放在 drawer 外，避免 overflow-y:auto 裁切；
+      {/* 【2026-12-08】悬浮导航箭头（上一/下一并排放在抽屉左侧外缘）：容器放 drawer 外避免 overflow-y:auto 裁切；
           点击切换板块 → onNavigate → BoardPage 更新 detail → board.label 变化 → 上方 effect 重拉成分股 */}
       <div className="board-nav-layer">
         <button

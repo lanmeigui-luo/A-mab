@@ -4707,10 +4707,10 @@ function runBoardNavAssertion() {
       '成分股 effect 依赖 board.label（切换板块自动重拉）');
     check(page.includes('setResp(null)') && page.includes('setDeepOpen(false)'),
       '切换时清旧成分股 + 关旧深度分析，避免短暂显示上一板块数据');
-    // 悬浮箭头：绝对/fixed 定位、圆形、首禁用
+    // 悬浮箭头：两个都在左侧并排、圆形、首禁用
     check(page.includes('className="board-nav-layer"') && page.includes('className="nav-arrow nav-prev"') &&
       page.includes('className="nav-arrow nav-next"'),
-      '左右两个导航箭头渲染');
+      '两个导航箭头渲染（上一/下一并排）');
     check(page.includes('disabled={!canPrev}') && page.includes('disabled={!canNext}'),
       '首/尾箭头置灰禁用');
     check(page.includes('onClick={(e) => { e.stopPropagation(); goPrev(); }') &&
@@ -4719,8 +4719,18 @@ function runBoardNavAssertion() {
     const css = fs.readFileSync('src/styles/global.css', 'utf8');
     check(css.includes('.board-nav-layer') && css.includes('pointer-events: none'),
       '导航层 pointer-events:none，只有箭头可点，不挡表格/遮罩');
-    check(/\.board-nav-layer \.nav-arrow[\s\S]*?position:\s*fixed/.test(css),
-      '箭头 fixed 定位（drawer 有 overflow-y:auto，放外层避免被裁）');
+    // 【2026-12-08 布局调整】两个箭头成组放抽屉左侧外缘、水平并排、整体垂直居中
+    const layerBlock = (css.match(/\.board-nav-layer \{[\s\S]*?\}/) ?? [''])[0];
+    check(layerBlock.includes('position: fixed') && layerBlock.includes('display: flex') &&
+      layerBlock.includes('flex-direction: row') && layerBlock.includes('gap: 8px') &&
+      layerBlock.includes('top: 50%') && layerBlock.includes('translateY(-50%)'),
+      '箭头组：fixed + flex 横向并排(gap 8px) + 整体垂直居中');
+    check(layerBlock.includes('right: calc(var(--board-drawer-w') && layerBlock.includes('+ 12px'),
+      '箭头组定位在抽屉左侧外缘（right = 抽屉宽度 + 12px 间距，不压面板）');
+    check(!/\.board-nav-layer \.nav-next\s*\{[^}]*right:/.test(css),
+      '取消原右箭头贴右边缘定位');
+    check(/\.board-nav-layer \.nav-arrow[\s\S]*?position:\s*static/.test(css),
+      '箭头改静态定位，由 flex 容器排布（放 drawer 外避免 overflow 裁切）');
   }
 }
 

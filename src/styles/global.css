@@ -630,26 +630,36 @@ body {
 .nav-arrow:disabled { opacity: 0.3; cursor: default; }
 .nav-prev { left: -52px; }
 .nav-next { right: -52px; }
-/* 板块详情左右悬浮导航：放在 drawer 外（drawer 有 overflow-y:auto 会裁外挂元素），
-   fixed 定位贴抽屉左右边缘、垂直居中；z-index 高于遮罩(50)但低于抽屉内容交互层。 */
+/* 板块详情悬浮导航：两个箭头成组放在【抽屉左侧外缘】，水平并排、整体垂直居中。
+   放在 drawer 外（drawer 有 overflow-y:auto 会裁外挂元素）；fixed 定位。
+   right = 抽屉宽度 + 12px 间距 → 箭头组右边缘距抽屉左边缘 12px，不压面板内容。
+   z-index 高于遮罩(50)；容器 pointer-events:none 只让箭头可点，不挡遮罩关闭。 */
 .board-nav-layer {
   position: fixed;
-  inset: 0;
-  pointer-events: none; /* 只有箭头本身可点，不挡遮罩关闭 */
+  top: 50%;
+  right: calc(var(--board-drawer-w, min(1000px, 96vw)) + 12px);
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: row;
+  gap: 8px;
+  pointer-events: none;
   z-index: 60;
 }
 .board-nav-layer .nav-arrow {
-  position: fixed;
-  top: 50%;
-  transform: translateY(-50%);
+  position: static; /* 覆盖 .nav-arrow 基类的 absolute + top/transform，改由 flex 容器排布 */
+  top: auto;
+  transform: none;
   pointer-events: auto;
   z-index: 61;
 }
-.board-nav-layer .nav-prev {
-  left: calc(100% - var(--board-drawer-w, min(1000px, 96vw)) - 52px);
-}
-.board-nav-layer .nav-next {
-  right: 12px;
+/* 视口 <1024 时抽屉左侧无足够空白并排放两个箭头：降级到抽屉内左上角，避开头部 */
+@media (max-width: 1023px) {
+  .board-nav-layer {
+    right: auto;
+    left: 8px;
+    top: 70px;
+    transform: none;
+  }
 }
 /* 面板箭头层：fixed 定位但 right 由面板 width state 驱动，随伸缩移动、随组件卸载消失。
    .detail-panel 有 overflow-y:auto（另一轴 visible 会被算成 auto），箭头必须放在 aside 外，否则被裁。 */
