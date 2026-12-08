@@ -3877,7 +3877,8 @@ function runTradeMarkersAssertion() {
       'StockDetail 接收外部传参（兜底）+ 用全局匹配结果传给 KlineChart');
     const chart = fs.readFileSync('src/components/KlineChart.tsx', 'utf8');
     check(chart.includes('matchTradeMarkers(rows, tradeMarkers)'), 'KlineChart 用纯函数匹配标记');
-    check(chart.includes('y1={m.priceY}'), 'KlineChart 画成交价短横线');
+    check(!chart.includes('x1={m.x - 9}') && !chart.includes('strokeDasharray="7 4"'),
+      '成交价短横线 / 水平虚线已删除（图表清爽）');
     check(chart.includes("<title>{m.tooltip}</title>"), 'B/S 有原生 tooltip');
     check(chart.includes("m.kind === 'buy' ? TRADE_MARKER_COLORS.buy : TRADE_MARKER_COLORS.sell"),
       'B/S 用独立配色（不与均线/战法线混淆）');
@@ -3958,10 +3959,20 @@ function runIntradayMarkersAssertion() {
     check(chart.includes('view.isIntraday && view.markers.map'), '分时 marker 独立渲染段');
     check(!chart.includes('strokeDasharray="7 4"'), '分时水平虚线已彻底删除');
     check(chart.includes('intradaySlot(m.time)'), '分时按时刻 → X 槽位精确打点');
-    check(chart.includes('polygon') && chart.includes('m.iconY - 5'), '日K 画三角箭头（同花顺风格）');
-    check(!chart.includes('x1={m.x - 9}'), '日K 成交价短横线已删除');
-    check(chart.includes("buy: '#16a34a'") && chart.includes("sell: '#dc2626'"),
-      'B 绿色 / S 红色');
+    check(!chart.includes('<line x1={m.x} y1={m.priceY}') && !chart.includes('x1={m.x - 9}'),
+      '引导线 / 短横线全部删除（图表清爽）');
+    check(!chart.includes('<polygon'), '极小的三角箭头已移除');
+    check(chart.includes('TRADE_MARKER_R') && chart.includes('const TRADE_MARKER_R = 10'),
+      'B/S 用半径 10px（直径 20px）圆形标签，≥16x16');
+    check((chart.match(/r=\{TRADE_MARKER_R\}/g) ?? []).length >= 2,
+      '分时 + 日K 两处都用醒目圆形标签');
+    check(chart.includes('fontWeight="800"') && chart.includes('fontSize="14"'),
+      '字母 B/S 大写加粗（14px / 800）');
+    check(chart.includes('stroke="#ffffff"'), '白色描边保证任意底色上都清晰');
+    check(chart.includes("buy: '#ef4444'") && chart.includes("sell: '#10b981'"),
+      'B 大红 #ef4444 / S 深绿 #10b981');
+    check(chart.includes('y(candle.low) + markerGap') && chart.includes('y(candle.high) - markerGap'),
+      '日K B 在 low 下方、S 在 high 上方（留间距不压蜡烛）');
     const mm = fs.readFileSync('src/lib/trade-markers.ts', 'utf8');
     check(mm.includes('export function matchIntradayTradeMarkers') &&
       mm.includes('export function matchTradeMarkers'), '分时与日K匹配函数并存');

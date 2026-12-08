@@ -103,11 +103,13 @@ const PLAN_COLORS = {
   stop: '#2563eb',
   target: '#7c3aed',
 };
-/** 实际成交买卖点配色（同花顺风格）：买入=绿色 B、卖出=红色 S；与均线(金/蓝/紫/青)区分 */
+/** 实际成交买卖点配色（同花顺/通达信风格）：买入 B=鲜艳大红、卖出 S=醒目深绿 */
 const TRADE_MARKER_COLORS = {
-  buy: '#16a34a',   // 绿色（B）
-  sell: '#dc2626',  // 红色（S）
+  buy: '#ef4444',   // 大红（B）
+  sell: '#10b981',  // 深绿（S）
 };
+/** B/S 圆形标签半径（直径 20px，满足「至少 16x16」且一眼可见） */
+const TRADE_MARKER_R = 10;
 
 /** 分时均价线配色 */
 const AVG_COLOR = '#f59e0b';
@@ -461,15 +463,17 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
     ].filter(Boolean) as { kind: string; y?: number; from?: number; to?: number; color: string; text: string }[];
 
     // 【交易标记】买卖点：按日期匹配到 K 线索引；找不到日期则跳过（停牌/数据缺失不报错）。
-    // B 画在该 K 线 low 下方、S 画在 high 上方；价格短横线画在真实成交价位置。
+    // 同花顺风格：B 圆形标签在当根 K 线 low 下方、S 在 high 上方，留出一个半径+间距，不压蜡烛实体。
     const matchedMarkers = matchTradeMarkers(rows, tradeMarkers);
+    const markerGap = TRADE_MARKER_R + 6; // 圆心距 low/high 的距离 = 半径 10 + 6px 净间距
+    const markerClampLo = PAD_T + TRADE_MARKER_R + 2;
+    const markerClampHi = mainBottom - TRADE_MARKER_R - 2;
     const markers = matchedMarkers.map((m) => {
       const candle = rows[m.index];
       const priceY = y(m.price);
-      // 图标位置：B 在最低价下方 14px、S 在最高价上方 14px，并夹在绘图区内
       const iconY = m.kind === 'buy'
-        ? Math.min(mainBottom - 4, Math.max(PAD_T + 12, y(candle.low) + 14))
-        : Math.min(mainBottom - 4, Math.max(PAD_T + 12, y(candle.high) - 14));
+        ? Math.min(markerClampHi, Math.max(markerClampLo, y(candle.low) + markerGap))
+        : Math.min(markerClampHi, Math.max(markerClampLo, y(candle.high) - markerGap));
       return {
         kind: m.kind,
         x: cx(m.index),
@@ -639,49 +643,27 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
 
         {/* —— 分时 B/S：精确打点（时刻 → X，成交价 → Y），无时间字段则 matchIntradayTradeMarkers 返回空 —— */}
         {view.isIntraday && view.markers.map((m, i) => (
-          <g key={'itm' + i}>
+          <g key={'itm' + i} style={{ cursor: 'help' }}>
             <title>{m.tooltip}</title>
-            {/* 从价格点指向图标的细引导线（同花顺式，只连该时刻，不贯穿全天） */}
-            <line x1={m.x} y1={m.priceY} x2={m.x} y2={m.iconY}
-              stroke={m.color} strokeWidth="1.2" opacity="0.8" />
-            {/* 成交价点 */}
-            <circle cx={m.x} cy={m.priceY} r="2.6" fill={m.color} />
-            {/* B/S 图标 */}
-            <circle cx={m.x} cy={m.iconY} r="8.5" fill={m.color} opacity="0.95" style={{ cursor: 'help' }} />
-            <text x={m.x} y={m.iconY + 3.4} fontSize="10.5" fill="#ffffff"
-              textAnchor="middle" fontWeight="700" style={{ pointerEvents: 'none' }}>
+            {/* 醒目圆形标签：直径 20px 底色 + 白色加粗大写字母，无引导线/短横线 */}
+            <circle cx={m.x} cy={m.iconY} r={TRADE_MARKER_R} fill={m.color} stroke="#ffffff" strokeWidth="1.5" />
+            <text x={m.x} y={m.iconY + 5} fontSize="14" fill="#ffffff"
+              textAnchor="middle" fontWeight="800" style={{ pointerEvents: 'none' }}>
               {m.label}
             </text>
           </g>
         ))}
 
-        {/* —— 日K B/S（同花顺风格）：B 在当根 K 线 low 下方绿色向上箭头、S 在 high 上方红色向下箭头 —— */}
+        {/* —— 日K B/S（同花顺风格）：B 标在 low 下方、S 标在 high 上方，醒目圆形标签+大写加粗字母 —— */}
         {!view.isIntraday && view.markers.map((m, i) => (
-          <g key={'tm' + i}>
+          <g key={'tm' + i} style={{ cursor: 'help' }}>
             <title>{m.tooltip}</title>
-            {m.kind === 'buy' ? (
-              /* 绿色向上箭头 + B：顶点贴 low，箭头朝上 */
-              <g>
-                <polygon
-                  points={`${m.x},${m.iconY - 4} ${m.x - 6},${m.iconY + 5} ${m.x + 6},${m.iconY + 5}`}
-                  fill={m.color}
-                  style={{ cursor: 'help' }}
-                />
-                <text x={m.x} y={m.iconY + 3.2} fontSize="9" fill="#ffffff"
-                  textAnchor="middle" fontWeight="800" style={{ pointerEvents: 'none' }}>B</text>
-              </g>
-            ) : (
-              /* 红色向下箭头 + S：顶点贴 high，箭头朝下 */
-              <g>
-                <polygon
-                  points={`${m.x},${m.iconY + 4} ${m.x - 6},${m.iconY - 5} ${m.x + 6},${m.iconY - 5}`}
-                  fill={m.color}
-                  style={{ cursor: 'help' }}
-                />
-                <text x={m.x} y={m.iconY + 2.6} fontSize="9" fill="#ffffff"
-                  textAnchor="middle" fontWeight="800" style={{ pointerEvents: 'none' }}>S</text>
-              </g>
-            )}
+            {/* 直径 20px 圆形标签：白色描边保证在任意 K 线底色上都清晰，无引导线/短横线 */}
+            <circle cx={m.x} cy={m.iconY} r={TRADE_MARKER_R} fill={m.color} stroke="#ffffff" strokeWidth="1.5" />
+            <text x={m.x} y={m.iconY + 5} fontSize="14" fill="#ffffff"
+              textAnchor="middle" fontWeight="800" style={{ pointerEvents: 'none' }}>
+              {m.label}
+            </text>
           </g>
         ))}
 
