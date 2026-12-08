@@ -3862,6 +3862,8 @@ function runTradeMarkersAssertion() {
     const modal = fs.readFileSync('src/components/WinRateTradeDetailModal.tsx', 'utf8');
     check(modal.includes('buyDate: record.trade.buyDate') && modal.includes('sellPrice: record.trade.sellPrice'),
       'Modal 点击时传四个买卖字段');
+    check(modal.includes('buyTime: record.trade.buyTime') && modal.includes('sellTime: record.trade.sellTime'),
+      '【2026-12-08 修复】Modal 同时传 buyTime/sellTime（分时精确打点必需，之前漏传导致分时失效）');
     const screen = fs.readFileSync('src/components/WinRateScreen.tsx', 'utf8');
     check((screen.match(/tradeMarkers\?:/g) ?? []).length >= 2,
       'WinRateScreen 两处 Props 类型都扩参');
@@ -3953,6 +3955,8 @@ function runIntradayMarkersAssertion() {
     check(detail.includes('findLatestTradeMarkers(wr.records, fullCode)'),
       'StockDetail 按 fullCode 从全量记录自动找最近交易（不依赖外部传参）');
     check(detail.includes('effectiveTradeMarkers'), '全局标记结果用于 K 线渲染');
+    check(detail.includes('tradeMarkers ?? autoTradeMarkers'),
+      '【2026-12-08 修复】外部传参优先于全局匹配（弹窗点开的确切记录不被覆盖）');
     const chart = fs.readFileSync('src/components/KlineChart.tsx', 'utf8');
     check(chart.includes('matchIntradayTradeMarkers(intradayDate, tradeMarkers)'),
       'KlineChart 分时 view 用纯函数匹配');
@@ -4040,16 +4044,17 @@ function runIntradayDateNormalizeAssertion() {
 
 // ───────── 全局标记 + 时间写入（2026-12-08 同花顺式重构） ─────────
 function runTradeMarkerGlobalAssertion() {
-  section('全局标记 GT1：按 fullCode 从全量记录找最近一次真实买卖');
+  section('全局标记 GT1：按 fullCode 找真实买卖（完整交易优先 + 确定性排序）');
   {
     const records = [
       { code: '600120', date: '2026-12-01', trade: { buyDate: '2026-12-01', buyPrice: 18, sellDate: '2026-12-03', sellPrice: 19, buyTime: '09:35', sellTime: '10:00' } },
       { code: '600120', date: '2026-12-05', trade: { buyDate: '2026-12-05', buyPrice: 20, sellDate: null, sellPrice: null, buyTime: '14:57' } },
       { code: '000001', date: '2026-12-06', trade: { buyDate: '2026-12-06', buyPrice: 11, sellDate: null, sellPrice: null } },
     ];
+    // 完整交易（12-01买/12-03卖）优先于未平仓（12-05买）——有始有终的一笔更适合复盘
     const sh = findLatestTradeMarkers(records, 'sh600120');
-    check(sh != null && sh.buyPrice === 20 && sh.buyTime === '14:57' && sh.sellPrice == null,
-      `sh600120 → 最近一次 12-05 买入（实际 ${JSON.stringify(sh)}）`);
+    check(sh != null && sh.buyPrice === 18 && sh.sellPrice === 19 && sh.buyDate === '2026-12-01' && sh.sellDate === '2026-12-03',
+      `sh600120 → 完整交易 12-01买/12-03卖（实际 ${JSON.stringify(sh)}）`);
     const sz = findLatestTradeMarkers(records, 'sz000001');
     check(sz != null && sz.buyPrice === 11 && sz.buyTime == null,
       'sz000001 → 唯一记录；无时间字段原样保留（分时自然不画）');
@@ -4057,7 +4062,20 @@ function runTradeMarkerGlobalAssertion() {
     check(findLatestTradeMarkers(null, 'sh600120') === null, 'null records → null');
     check(findLatestTradeMarkers(records, null) === null, 'null fullCode → null');
     // 纯 6 位 code 也兼容
-    check(findLatestTradeMarkers(records, '600120')?.buyPrice === 20, '纯 6 位 code 兼容');
+    check(findLatestTradeMarkers(records, '600120')?.buyPrice === 18, '纯 6 位 code 兼容');
+    // 【确定性】倒序输入也挑同一条（bug 复现：旧 >= 会因遍历顺序挑错）
+    const reversed = [...records].reverse();
+    const shRev = findLatestTradeMarkers(reversed, 'sh600120');
+    check(shRev != null && shRev.buyPrice === sh!.buyPrice && shRev.sellPrice === sh!.sellPrice,
+      '倒序输入 → 同一结果（确定性，消除遍历顺序依赖）');
+    // 【两条完整交易】取记录日更新的那条
+    const twoComplete = [
+      { code: '600839', date: '2026-12-01', trade: { buyDate: '2026-12-01', buyPrice: 8.77, sellDate: '2026-12-02', sellPrice: 9.0 } },
+      { code: '600839', date: '2026-12-07', trade: { buyDate: '2026-12-07', buyPrice: 8.77, sellDate: '2026-12-08', sellPrice: 8.99 } },
+    ];
+    const two = findLatestTradeMarkers(twoComplete, 'sh600839');
+    check(two != null && two.buyDate === '2026-12-07' && two.buyPrice === 8.77 && two.sellDate === '2026-12-08' && two.sellPrice === 8.99,
+      `两条完整交易 → 取记录日更新的一条（实际 ${JSON.stringify(two)}）`);
     // 未买入（buyPrice=null）不算真实交易
     const noBuy = [{ code: '300130', date: '2026-12-07', trade: { buyDate: null, buyPrice: null } }];
     check(findLatestTradeMarkers(noBuy, 'sz300130') === null, '只有占位/未买入 → null');

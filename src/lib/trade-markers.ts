@@ -152,7 +152,10 @@ export function matchIntradayTradeMarkers(
  *
  * - fullCode 形如 'sh600120' / 'sz000001' / 'bj920000'，也兼容纯 6 位 code；
  * - 只认有 buyPrice>0 的记录（占位/未买入不画）；
- * - 「最近一次」按该记录的有效日排序：sellDate ?? buyDate ?? date，取最大者；
+ * - 「最近一次」用确定性排序键：优先【已平仓完整交易】(有 sellDate)，同级按【记录日 date】取最新；
+ *   2026-12-08 Bug：旧实现按 sellDate??buyDate??date + `>=` 排序，多条记录并列时会让后遍历的
+ *   覆盖前面的，挑到错误记录（截图「买入 12-08 ¥8.99」=卖出价串到买入文案）。改为严格 `>` 比较 +
+ *   完整交易优先，保证同一批数据任何遍历顺序结果一致（确定性）。
  * - 找不到返回 null（调用方不画标记）。
  *
  * 纯函数、零依赖、无 @/ 别名，可进 tsconfig.test.json。
@@ -178,15 +181,21 @@ export function findLatestTradeMarkers(
   // fullCode 前两位是交易所前缀（sh/sz/bj），取后 6 位；纯 6 位直接用。
   const code = /^(sh|sz|bj)\d{6}$/i.test(fullCode) ? fullCode.slice(2) : fullCode;
   let latest: MarkersRecordLike | null = null;
-  let latestDay = '';
+  let bestRank = -1;
   for (const r of records) {
     if (!r || r.code !== code) continue;
     if (r.trade?.buyPrice == null || !Number.isFinite(r.trade.buyPrice) || r.trade.buyPrice <= 0) continue;
-    const day = normalizeDateKey(r.trade.sellDate ?? r.trade.buyDate ?? r.date);
+    // 排序键：完整交易(sellDate+sellPrice均有) > 未平仓；同级按记录日 date 取最新。
+    const complete = r.trade.sellDate != null && r.trade.sellPrice != null && Number.isFinite(r.trade.sellPrice) && (r.trade.sellPrice ?? 0) > 0
+      ? 1 : 0;
+    const day = normalizeDateKey(r.date);
     if (!day) continue;
-    if (latest == null || day >= latestDay) {
+    // 字典序日期可直接比较（YYYY-MM-DD）；把 complete 提到高位、日期作为低位。
+    const rank = complete * 1_000_000 + Number(day.replace(/-/g, ''));
+    // 【严格 >】并列时保留先遍历到的记录 → 结果确定性，不再被后到的错误记录覆盖。
+    if (rank > bestRank) {
+      bestRank = rank;
       latest = r;
-      latestDay = day;
     }
   }
   if (!latest) return null;

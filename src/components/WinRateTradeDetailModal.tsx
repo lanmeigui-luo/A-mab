@@ -15,6 +15,7 @@ import type { KlineResponse, KlineRow } from '@/domain/types';
 import { getWinRateConfig } from '@/domain/winrate-config';
 import { fmtNum } from '@/lib/format';
 import { toFullCode } from '@/lib/full-code';
+import type { TradeMarkers } from '@/lib/trade-markers';
 
 
 const UP_COLOR = '#e23b3b'; // 红涨
@@ -184,8 +185,8 @@ export function WinRateTradeDetailModal({
     nav?: NavContext | null,
     overridePlan?: ReturnType<typeof planFromRecord>,
     overrideStrategyName?: string | null,
-    /** 【2026-12-07】实际买卖点，供 K 线画 B/S 标记 */
-    tradeMarkers?: { buyDate?: string | null; buyPrice?: number | null; sellDate?: string | null; sellPrice?: number | null } | null,
+    /** 【2026-12-08】实际买卖点（含精确 buyTime/sellTime），供 K 线画 B/S 标记 */
+    tradeMarkers?: TradeMarkers | null,
   ) => void;
   nav?: NavContext | null;
   onNavigate?: (delta: number) => void;
@@ -341,8 +342,10 @@ export function WinRateTradeDetailModal({
                         {
                           buyDate: record.trade.buyDate,
                           buyPrice: record.trade.buyPrice,
+                          buyTime: record.trade.buyTime,
                           sellDate: record.trade.sellDate,
                           sellPrice: record.trade.sellPrice,
+                          sellTime: record.trade.sellTime,
                         },
                       )
                     }

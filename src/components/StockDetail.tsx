@@ -254,13 +254,15 @@ export function StockDetail({ fullCode, name, quote, resp, watchList, onToast, n
     () => filterWinRateRecords(wr.records, { code: stockCode, excludeAnomaly: true }),
     [wr.records, stockCode],
   );
-  // 【2026-12-08 全局标记】按 fullCode 从全量记录自动找最近一次真实买卖，不依赖外部传参、
-  // 翻页自动跟随（fullCode 变化即重算）。外部 tradeMarkers 仅作兜底（极少数 code 格式特殊情况）。
+  // 【2026-12-08 标记选取】优先级：外部传参 > 全局匹配。
+  // 外部传参来自交易详情弹窗点开的那【一笔确切记录】（含精确 buyTime/sellTime），是最权威口径；
+  // 全局匹配仅在没有外部传参时兜底（自选股/大盘等普通入口、或翻页时被 App 清空后的导航）。
+  // 2026-12-08 事故：曾把全局匹配设为优先，导致多记录股票挑错记录（tooltip 显示卖出价配买入文案）。
   const autoTradeMarkers = useMemo(
     () => findLatestTradeMarkers(wr.records, fullCode),
     [wr.records, fullCode],
   );
-  const effectiveTradeMarkers = autoTradeMarkers ?? tradeMarkers;
+  const effectiveTradeMarkers = tradeMarkers ?? autoTradeMarkers;
   const stockStats = useMemo(
     () => computeWinRateStats(wr.records, { code: stockCode, excludeAnomaly: true }),
     [wr.records, stockCode],
