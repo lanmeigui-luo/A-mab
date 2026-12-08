@@ -630,9 +630,10 @@ body {
 .nav-arrow:disabled { opacity: 0.3; cursor: default; }
 .nav-prev { left: -52px; }
 .nav-next { right: -52px; }
-/* 板块详情悬浮导航：两个箭头成组放在【抽屉左侧外缘】，水平并排、整体垂直居中。
+/* 板块详情悬浮导航：两个箭头成组放在【抽屉左侧外缘】，上下垂直并排、整体垂直居中。
    放在 drawer 外（drawer 有 overflow-y:auto 会裁外挂元素）；fixed 定位。
    right = 抽屉宽度 + 12px 间距 → 箭头组右边缘距抽屉左边缘 12px，不压面板内容。
+   width:max-content → 容器宽度自适应（column 下由按钮撑开），不被固定宽度卡住。
    z-index 高于遮罩(50)；容器 pointer-events:none 只让箭头可点，不挡遮罩关闭。 */
 .board-nav-layer {
   position: fixed;
@@ -640,8 +641,9 @@ body {
   right: calc(var(--board-drawer-w, min(1000px, 96vw)) + 12px);
   transform: translateY(-50%);
   display: flex;
-  flex-direction: row;
-  gap: 8px;
+  flex-direction: column;
+  gap: 10px;
+  width: max-content;
   pointer-events: none;
   z-index: 60;
 }

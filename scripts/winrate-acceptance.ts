@@ -4719,12 +4719,14 @@ function runBoardNavAssertion() {
     const css = fs.readFileSync('src/styles/global.css', 'utf8');
     check(css.includes('.board-nav-layer') && css.includes('pointer-events: none'),
       '导航层 pointer-events:none，只有箭头可点，不挡表格/遮罩');
-    // 【2026-12-08 布局调整】两个箭头成组放抽屉左侧外缘、水平并排、整体垂直居中
+    // 【2026-12-08】两个箭头成组放抽屉左侧外缘、上下垂直并排、整体垂直居中
     const layerBlock = (css.match(/\.board-nav-layer \{[\s\S]*?\}/) ?? [''])[0];
     check(layerBlock.includes('position: fixed') && layerBlock.includes('display: flex') &&
-      layerBlock.includes('flex-direction: row') && layerBlock.includes('gap: 8px') &&
+      layerBlock.includes('flex-direction: column') && layerBlock.includes('gap: 10px') &&
       layerBlock.includes('top: 50%') && layerBlock.includes('translateY(-50%)'),
-      '箭头组：fixed + flex 横向并排(gap 8px) + 整体垂直居中');
+      '箭头组：fixed + flex column 上下并排(gap 10px) + 整体垂直居中');
+    check(layerBlock.includes('width: max-content'),
+      '容器宽度自适应（max-content，column 下由按钮撑开，不被固定宽度卡住）');
     check(layerBlock.includes('right: calc(var(--board-drawer-w') && layerBlock.includes('+ 12px'),
       '箭头组定位在抽屉左侧外缘（right = 抽屉宽度 + 12px 间距，不压面板）');
     check(!/\.board-nav-layer \.nav-next\s*\{[^}]*right:/.test(css),
