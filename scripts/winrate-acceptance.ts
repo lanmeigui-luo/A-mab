@@ -108,6 +108,7 @@ import {
   toMinuteBar,
   evaluateIntradayEntry,
   evaluateDailyEntryFallback,
+  evaluateBoardEntry,
   buyRangeOverlap,
   clampToBuyRange,
   type MinuteBar,
@@ -1456,7 +1457,7 @@ function runHybridBuyTimingAssertion() {
   section('混合时机 M10：战法配置生效范围');
   {
     const c = WINRATE_STRATEGY_CONFIG;
-    check(c['first-board'].buyTiming === 't_close_or_next_open', '首板打板 → 混合');
+    check(c['first-board'].buyTiming === 't_next_open', '首板打板 → 次日早盘受控打板（2026-12-11 由混合改为次日买）');
     check(c['dragon'].buyTiming === 't_close_or_next_open', '龙头战法 → 混合');
     check(c['pullback-buy'].buyTiming === 't_close_or_next_open', '低吸回踩 → 混合');
     check(c['board-advance'].buyTiming === 't_next_open', '连板晋级保持次日买（与上轮决策一致）');
@@ -1628,12 +1629,13 @@ function runDynamicRulesAssertion() {
 
 function runEntryEngineAssertion() {
   // ── N1. 12 战法 entryStyle 映射（与 buyTiming 互补、不取代）──
-  // 用户最新拍板：instant 仅保留首板打板 / 连板晋级纯打板，其余非尾盘战法一律 intraday_limit。
-  section('盘中买入引擎 N1：12 战法 entryStyle 映射（纯打板 instant / 其余全天候挂单）');
+  // 【2026-12-11 改造】首板/连板从 instant 改为 intraday_limit（打板受控变体 boardEntry），
+  // 不再有 instant 战法：instant 逻辑保留仅为老记录零回归。其余非尾盘战法仍 intraday_limit。
+  section('盘中买入引擎 N1：12 战法 entryStyle 映射（打板受控 intraday_limit / 其余全天候挂单）');
   {
     const EXPECT: Record<string, string> = {
-      'first-board': 'instant',
-      'board-advance': 'instant',
+      'first-board': 'intraday_limit',
+      'board-advance': 'intraday_limit',
       'trend-break': 'intraday_limit',
       'ma-bull': 'intraday_limit',
       'dragon': 'intraday_limit',
@@ -1654,8 +1656,8 @@ function runEntryEngineAssertion() {
     check(allMatch, '12 战法 entryStyle 逐项与拍板映射一致');
     check(
       WINRATE_STRATEGY_CONFIG['overnight-hold'].buyTiming === 't_close' &&
-        WINRATE_STRATEGY_CONFIG['first-board'].buyTiming === 't_close_or_next_open',
-      'entryStyle 不取代 buyTiming：两个战法原 buyTiming 保持不变',
+        WINRATE_STRATEGY_CONFIG['first-board'].buyTiming === 't_next_open',
+      'buyTiming 修正：首板由混合改为 t_next_open，避免降解成记录日收盘买；隔夜仍 t_close',
     );
     check(
       Object.keys(ENTRY_STYLE_LABELS).length === 3 &&
@@ -1791,6 +1793,92 @@ function runEntryEngineAssertion() {
     );
   }
 
+  // ── N6b. 打板受控判定（2026-12-11：首板/连板 instant → intraday_limit）──
+  const bmb = (date: string, open: number, high: number, low: number, close: number): MinuteBar =>
+    ({ date, open, high, low, close });
+  section('打板 BD1：开盘超限必死（即使盘中回落也绝不买入）');
+  {
+    const boardPlan = { buyLow: 10, buyHigh: 10.5, stop: 9, boardEntry: true };
+    const window = { start: '09:30', end: '10:30', mode: 'intraday' as const, note: '打板' };
+    // 09:30 高开 10.8 > buyHigh 10.5，随后 10:00 回落到区间内 10.2 → 仍必须判 high_open_unfilled
+    const bars = [
+      bmb('2026-01-02 09:30:00', 10.8, 10.85, 10.75, 10.8),
+      bmb('2026-01-02 10:00:00', 10.2, 10.3, 10.1, 10.25),
+    ];
+    const d = evaluateBoardEntry(bars, boardPlan, window);
+    check(d.kind === 'high_open_unfilled', `开盘超限 → high_open_unfilled，无视回落（实际 ${d.kind}）`);
+    // 经 evaluateIntradayEntry 入口分流也一致
+    const viaMain = evaluateIntradayEntry(bars, boardPlan, 'intraday_limit', window);
+    check(viaMain.kind === 'high_open_unfilled', '经 evaluateIntradayEntry 分流 → 打板判定生效');
+    // 通用 intraday_limit 不带 boardEntry → 仍买回落（零回归）
+    const generic = evaluateIntradayEntry(bars, { buyLow: 10, buyHigh: 10.5, stop: 9 }, 'intraday_limit', window);
+    check(generic.kind === 'bought', '通用 intraday_limit 仍可买回落（不受打板规则影响）');
+  }
+
+  section('打板 BD2：低开不判死 + 盘中上穿 buyLow 按进入价买入（弱转强收复）');
+  {
+    const boardPlan = { buyLow: 10, buyHigh: 10.5, stop: 9, boardEntry: true };
+    const window = { start: '09:30', end: '10:30', mode: 'intraday' as const, note: '打板' };
+    // 09:30 低开 9.8 < buyLow 10，10:05 首次 high 上穿到 10.1 → 买入，按进入价 clamp
+    const bars = [
+      bmb('2026-01-02 09:30:00', 9.8, 9.9, 9.7, 9.85),
+      bmb('2026-01-02 09:35:00', 9.85, 9.95, 9.8, 9.9), // 仍未上穿
+      bmb('2026-01-02 10:05:00', 9.95, 10.1, 9.9, 10.05), // high 上穿 buyLow
+    ];
+    const d = evaluateBoardEntry(bars, boardPlan, window);
+    check(d.kind === 'bought' && d.barDate.includes('10:05'), `低开后首次上穿买入（实际 ${JSON.stringify(d)}）`);
+    const dd = d as Extract<typeof d, { kind: 'bought' }>;
+    check(dd.buyPrice >= 10 && dd.buyPrice <= 10.5, `成交价 clamp 在区间内（实际 ${dd.buyPrice}）`);
+  }
+
+  section('打板 BD3：不接飞刀（跌破 buyLow 未上穿收回 → 不买）');
+  {
+    const boardPlan = { buyLow: 10, buyHigh: 10.5, stop: 9, boardEntry: true };
+    const window = { start: '09:30', end: '10:30', mode: 'intraday' as const, note: '打板' };
+    // 低开后一路下行，high 始终 < buyLow → 不下刀
+    const falling = [
+      bmb('2026-01-02 09:30:00', 9.8, 9.85, 9.6, 9.7),
+      bmb('2026-01-02 09:40:00', 9.7, 9.75, 9.4, 9.5),
+      bmb('2026-01-02 10:00:00', 9.5, 9.6, 9.2, 9.3),
+    ];
+    check(evaluateBoardEntry(falling, boardPlan, window).kind === 'skip', '一路下跌未上穿 buyLow → skip（不接飞刀）');
+    // 开盘在区间内后跌破，随后未收回 → 首根 open 在区间内仍买（规则③开盘价买入）
+    const openInRange = [bmb('2026-01-02 09:30:00', 10.1, 10.15, 9.9, 9.95)];
+    check(evaluateBoardEntry(openInRange, boardPlan, window).kind === 'bought',
+      '开盘在区间内 → 首根按开盘价买入（规则③）');
+  }
+
+  section('打板 BD4：窗口严格（上穿发生在 10:30 之后 → 作废留痕）');
+  {
+    const boardPlan = { buyLow: 10, buyHigh: 10.5, stop: 9, boardEntry: true };
+    const window = { start: '09:30', end: '10:30', mode: 'intraday' as const, note: '打板' };
+    const bars = [
+      bmb('2026-01-02 09:30:00', 9.8, 9.9, 9.7, 9.85), // 低开
+      bmb('2026-01-02 11:00:00', 9.9, 10.2, 9.8, 10.1), // 窗口外才上穿
+    ];
+    check(evaluateBoardEntry(bars, boardPlan, window).kind === 'window_exceeded',
+      '低开后上穿发生在 10:30 之后 → window_exceeded（1小时窗口真正生效）');
+  }
+
+  section('打板 BD5：配置与 buyTiming 修正（前后端一致，不降解成记录日收盘买）');
+  {
+    const cfg = fs.readFileSync('src/domain/winrate-config.ts', 'utf8');
+    check(/id: 'first-board'[\s\S]{0,200}buyTiming: 't_next_open'[\s\S]{0,80}entryStyle: 'intraday_limit'/.test(cfg),
+      '首板：t_next_open + intraday_limit（不再 t_close_or_next_open/instant）');
+    check(/id: 'board-advance'[\s\S]{0,200}buyTiming: 't_next_open'[\s\S]{0,80}entryStyle: 'intraday_limit'/.test(cfg),
+      '连板：t_next_open + intraday_limit');
+    const tp = fs.readFileSync('server/strategies/tradeplan.mjs', 'utf8');
+    check(/'first-board': 't_next_open'/.test(tp), '后端 BUY_TIMING_BY_STRATEGY 首板同步为 t_next_open');
+    const mon = fs.readFileSync('src/hooks/useIntradayMonitor.ts', 'utf8');
+    check(mon.includes("boardEntry: r.strategyId === 'first-board' || r.strategyId === 'board-advance'"),
+      '监控端按 strategyId 注入 boardEntry 标志');
+    check(mon.includes("dec.kind === 'high_open_unfilled'"),
+      '监控端消费 high_open_unfilled 决策（软标记 + 留痕）');
+    // 不降解断言：t_next_open 不进入 t_close_or_next_open 降解分支
+    check(!cfg.includes("id: 'first-board', name: '首板打板', holding: '次日', available: true, buyTiming: 't_close_or_next_open'"),
+      '首板不再配 t_close_or_next_open（杜绝降解成记录日收盘买）');
+  }
+
   // ── N7. simulateTrade 端到端：防重锁定 / 日K翻案 / 老记录零回归 ──
   section('盘中买入引擎 N7：simulateTrade 端到端（防重锁定 / 日K翻案 / 零回归）');
   {
@@ -1880,10 +1968,10 @@ function runFullDayEntryAssertion() {
     );
   }
 
-  section('全天挂单 F2：纯打板保留 instant，其余非尾盘战法全部全天候挂单');
+  section('全天挂单 F2：打板受控 intraday_limit（boardEntry），其余非尾盘战法全天候挂单');
   {
-    check(WINRATE_STRATEGY_CONFIG['first-board'].entryStyle === 'instant', '首板打板 → instant（开盘秒买）');
-    check(WINRATE_STRATEGY_CONFIG['board-advance'].entryStyle === 'instant', '连板晋级 → instant（开盘秒买）');
+    check(WINRATE_STRATEGY_CONFIG['first-board'].entryStyle === 'intraday_limit', '首板打板 → intraday_limit（早盘受控，非全天）');
+    check(WINRATE_STRATEGY_CONFIG['board-advance'].entryStyle === 'intraday_limit', '连板晋级 → intraday_limit（早盘受控，非全天）');
     for (const id of [
       'trend-break', 'ma-bull', 'dragon', 'pullback-buy',
       'dragon-return', 'oversold-bounce', 'ultra-short', 'volume-price-up',
@@ -2841,7 +2929,7 @@ function runLimitUpTimingAssertion() {
     check(tp.includes('const BUY_TIMING_BY_STRATEGY'), '后端存在买入时机映射');
     check(tp.includes("'ma-bull': 't_next_open'"), '均线多头 = 次日开盘买（旋极信息同款）');
     check(tp.includes("'overnight-hold': 't_close'"), '隔夜持股 = 记录日尾盘买');
-    check(tp.includes("'first-board': 't_close_or_next_open'"), '首板打板 = 收盘优先、买不到顺延次日');
+    check(tp.includes("'first-board': 't_next_open'"), '首板打板 = 次日早盘受控打板（2026-12-11 同步前端 t_next_open）');
     check(tp.includes("'pullback-buy': 't_close_or_next_open'"), '低吸回踩 = 收盘优先、买不到顺延次日');
     check(tp.includes("if (buyTiming === 't_close') {"), '涨停分支按 t_close 单独处理');
     check(tp.includes('limitUpNextSession = true'), '次日介入型涨停有显式标记');

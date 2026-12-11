@@ -109,10 +109,13 @@ interface RawDef {
  * 已核对的后端 STRATEGY_DEFS 子集（id / name / holding / available / 规则说明）
  *
  * entryStyle 映射依据（用户拍板，与 buyTiming 互补、不取代）：
- *  - instant（【仅纯打板】首板打板、连板晋级）
- *    → 买入日 9:30 第一分钟按开盘价一次性判定，高开超限 / 一字板 / 低开即未成交。
- *    这类战法必须开盘秒买，错过开盘即失去打板意义，不参与全天候挂单。
- *  - intraday_limit（其余所有非尾盘战法）：趋势突破、均线多头、龙头战法、低吸回踩、
+ *  - intraday_limit【打板受控变体】（首板打板、连板晋级，plan.boardEntry=true）
+ *    → 【2026-12-11 改造】由 instant 而来，但不再是「9:30 一次性判定」。早盘 09:30-10:30 窗口内：
+ *      ①开盘 open>buyHigh 直接 high_open_unfilled 全天作废（防无脑追高）；
+ *      ②低开不判死，盘中首次 high 上穿 buyLow 按进入价买入（弱转强）；
+ *      ③开盘在区间内正常买；④跌破 buyLow 未上穿收回不买（不接飞刀）。
+ *      这样 1 小时窗口真正生效，不再因 instant 秒判而名存实亡。
+ *  - intraday_limit（通用，其余非尾盘战法）：趋势突破、均线多头、龙头战法、低吸回踩、
  *    龙回头、超跌反弹、超短线战法、量价齐升
  *    → 买入日盘中每分钟检查价格是否进入 [buyLow,buyHigh]，落入即买；开盘超限也绝不放弃，
  *    14:50 未触发交日K兜底用日内极值无条件复核（不依赖盘中软标记）。
@@ -120,8 +123,8 @@ interface RawDef {
  *    事件驱动（未接入，不产生信号）→ 完全交给日K结算。
  */
 const RAW_DEFS: RawDef[] = [
-  { id: 'first-board', name: '首板打板', holding: '次日', available: true, buyTiming: 't_close_or_next_open', entryStyle: 'instant', entryTimeWindow: ENTRY_WINDOWS.board, ruleNote: '记录日收盘优先、封板或超区间顺延次日；次日冲高或封板走弱即离场，持股 ≤1 个交易日' },
-  { id: 'board-advance', name: '连板晋级', holding: '次日', available: true, buyTiming: 't_next_open', entryStyle: 'instant', entryTimeWindow: ENTRY_WINDOWS.board, ruleNote: '次日换手晋级失败即离场，持股 ≤1 个交易日' },
+  { id: 'first-board', name: '首板打板', holding: '次日', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.board, ruleNote: '次日早盘 09:30-10:30 打板：高开超限即作废、低开盘中上穿买、破位不接飞刀；冲高或封板走弱即离场，持股 ≤1 个交易日' },
+  { id: 'board-advance', name: '连板晋级', holding: '次日', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.board, ruleNote: '次日早盘 09:30-10:30 晋级打板（同首板受控判定）；换手晋级失败即离场，持股 ≤1 个交易日' },
   { id: 'trend-break', name: '趋势突破', holding: '5-20 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.allDay, ruleNote: '突破后沿趋势持有 5-20 个交易日，跌破关键支撑离场' },
   { id: 'ma-bull', name: '均线多头', holding: '10-30 天', available: true, buyTiming: 't_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.allDay, ruleNote: '均线多头排列中持有 10-30 个交易日，均线走坏离场' },
   { id: 'dragon', name: '龙头战法', holding: '1-5 天', available: true, buyTiming: 't_close_or_next_open', entryStyle: 'intraday_limit', entryTimeWindow: ENTRY_WINDOWS.allDay, ruleNote: '记录日收盘优先、封板或超区间顺延次日；龙头主升持有 1-5 个交易日，断板即走' },

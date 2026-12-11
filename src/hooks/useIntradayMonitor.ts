@@ -380,6 +380,9 @@ async function processCode(
         weakToStrong: r.strategyId === 'ultra-short'
           ? { enabled: true, endWindow: '10:00' }
           : null,
+        // 【2026-12-11】首板/连板走打板受控判定（开盘超限必死/低开抓上穿/不接飞刀），
+        // 不复用通用 intraday_limit 的「开盘超限后回落也买」。
+        boardEntry: r.strategyId === 'first-board' || r.strategyId === 'board-advance',
       };
       // 买入时间窗口：优先记录时快照，老记录按 strategyId 反查配置；均无则不限制（零回归）
       const entryWindow = r.entryTimeWindow ?? getEntryTimeWindow(r.strategyId);
@@ -412,6 +415,14 @@ async function processCode(
         updateTrade(r.id, {
           intradayEntryResolved: 'unfilled',
           entrySource: 'intraday',
+        });
+      } else if (dec.kind === 'high_open_unfilled') {
+        // 【2026-12-11 打板专用】09:30 开盘 open>buyHigh → 当天作废，绝不接回落；
+        // 软标记 + 异常留痕（high_open_unfilled），与日K兜底 t_next_open 的同名判定口径一致。
+        updateTrade(r.id, {
+          intradayEntryResolved: 'unfilled',
+          entrySource: 'intraday',
+          anomalies: [...new Set([...(r.trade.anomalies || []), 'high_open_unfilled' as never])],
         });
       } else if (dec.kind === 'window_exceeded') {
         // 【分层买入时间窗口】价格条件达成，但触发时刻超出该战法允许买入时间：

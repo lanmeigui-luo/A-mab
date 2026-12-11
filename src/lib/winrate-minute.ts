@@ -139,6 +139,14 @@ export interface EntryPlan {
     /** 超短线早盘窗口结束时刻（默认 '10:00'） */
     endWindow: string;
   } | null;
+  /**
+   * 【2026-12-11 打板专用】首板打板 / 连板晋级在 intraday_limit 模式下的受控判定开关。
+   * 规则：①09:30 开盘 open>buyHigh → high_open_unfilled 全天作废（即使回落）；
+   *      ②低开(open<buyLow)不判死，早盘窗口内首次 high>=buyLow 按进入价买入；
+   *      ③开盘在区间内正常买；④盘中跌破 buyLow 且未上穿收回 → 不买（不接飞刀）。
+   * 仅打板战法置 true；其余 intraday_limit 战法保持通用逻辑（零回归）。
+   */
+  boardEntry?: boolean;
 }
 
 /** 盘中买入判定结果 */
@@ -146,6 +154,8 @@ export type EntryDecision =
   | { kind: 'bought'; buyPrice: number; barDate: string }
   /** instant 9:30 一次性判定为未成交（高开超限 / 一字板 / 低开） */
   | { kind: 'unfilled' }
+  /** 【2026-12-11 打板专用】09:30 开盘 open>buyHigh（高开超限）→ 全天作废，即使盘中回落 */
+  | { kind: 'high_open_unfilled'; barDate: string }
   /** 买卖计划残缺（buyLow 或 stop 缺失）→ 绝对禁止买入，直接终态 invalid */
   | { kind: 'invalid' }
   /**
@@ -182,6 +192,62 @@ export function clampToBuyRange(price: number, buyLow: number | null, buyHigh: n
 }
 
 /**
+ * 【2026-12-11 打板专用受控判定】首板打板 / 连板晋级从 instant 改为 intraday_limit 后，
+ * 用本函数严格约束早盘打板语义（绝不「突破就买」）。调用方需保证 bars 已按同一交易日切片、升序。
+ *
+ * 四条规则：
+ *  ① 开盘超限必死：09:30 首根 open > buyHigh → high_open_unfilled，当天后续哪怕回落也绝不买入；
+ *     一字涨停（open≥涨停价且四价相等）同样买不进 → unfilled。
+ *  ② 低开不判死 + 抓弱转强：open < buyLow 时继续监控，窗口内首次出现 high>=buyLow（盘中进入/收复区间）
+ *     → 按进入价成交（clamp 到区间）；若始终未上穿 buyLow → 不买。
+ *  ③ 开盘在区间内：正常按盘中落入区间的价格买入（等价于通用 intraday_limit 首根命中）。
+ *  ④ 不接飞刀：盘中跌破 buyLow 且未上穿收回的 bar 不触发买入——买点必须是「high 曾上穿 buyLow」的那根，
+ *     严格低于 buyLow 的 bar（high<buyLow）直接跳过，绝不在下跌途中接刀。
+ *
+ * 与前修复的关系：通用 intraday_limit 刻意允许「开盘超限后回落买入」（见 evaluateIntradayEntry 注释），
+ * 本函数仅服务打板战法（plan.boardEntry=true），两条语义互不干扰。
+ */
+export function evaluateBoardEntry(
+  bars: MinuteBar[],
+  plan: EntryPlan,
+  window?: EntryTimeWindow | null,
+): EntryDecision {
+  if (bars.length === 0 || plan.buyLow == null || plan.buyHigh == null) return { kind: 'skip' };
+  const first = bars[0];
+
+  // ① 开盘超限必死：一字涨停 / 高开超 buyHigh → 全天作废，不看后续任何回落 bar
+  const oneWordLimit =
+    plan.limitUpPrice != null &&
+    first.open >= plan.limitUpPrice &&
+    first.open === first.high && first.high === first.low && first.low === first.close;
+  if (oneWordLimit) return { kind: 'unfilled' };
+  if (first.open > plan.buyHigh) return { kind: 'high_open_unfilled', barDate: first.date };
+
+  // ③ 开盘在区间内（open ∈ [buyLow, buyHigh]）→ 首根即买入，按开盘价（已在区间内）
+  if (first.open >= plan.buyLow && first.open <= plan.buyHigh) {
+    if (!isWithinEntryTimeWindow(window, first.date)) {
+      return { kind: 'window_exceeded', barDate: first.date };
+    }
+    return { kind: 'bought', buyPrice: first.open, barDate: first.date };
+  }
+
+  // ② + ④ 低开（open < buyLow）：窗口内找首根「high 上穿 buyLow」的 bar。
+  // high<buyLow 的 bar 一律跳过（④ 不接飞刀：下跌途中不买）；首次 high>=buyLow 才买（② 弱转强收复）。
+  for (const b of bars) {
+    const high = Math.max(b.open, b.close, b.high);
+    if (high < plan.buyLow) continue; // 仍在区间下方 → 不接飞刀
+    if (!isWithinEntryTimeWindow(window, b.date)) {
+      // 上穿发生在窗口外：记录留痕，但不买（打板窗口严格，过时作废）
+      return { kind: 'window_exceeded', barDate: b.date };
+    }
+    // 按进入价成交：开盘已在上穿后的区间内用开盘价，否则 clamp 到 buyLow（进入区间的第一刻）
+    return { kind: 'bought', buyPrice: clampToBuyRange(b.open, plan.buyLow, plan.buyHigh), barDate: b.date };
+  }
+
+  return { kind: 'skip' }; // 全天未上穿 buyLow → 不买（飞刀未收回）
+}
+
+/**
  * 盘中买入主判定（纯函数，供 useIntradayMonitor 与离线验收共用）。
  * 调用方必须先按【同一交易日】切片（sliceDayBars）并按时间升序传入，避免缺口回填串日。
  *  - daily_only（含老记录缺省）→ skip：完全不参与盘中买入，只交日K结算。
@@ -203,6 +269,12 @@ export function evaluateIntradayEntry(
     return { kind: 'invalid' };
   }
   if (plan.buyHigh == null) return { kind: 'skip' };
+
+  // 【2026-12-11】打板专用受控判定：首板/连板改 intraday_limit 后，走严格早盘打板语义，
+  // 绝不复用通用 intraday_limit 的「开盘超限后回落也买」（那会变成无脑接回落）。
+  if (style === 'intraday_limit' && plan.boardEntry === true) {
+    return evaluateBoardEntry(bars, plan, window);
+  }
 
   if (style === 'instant') {
     const first = bars[0];

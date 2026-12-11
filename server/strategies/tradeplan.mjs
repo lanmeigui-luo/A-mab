@@ -32,7 +32,7 @@ const r2 = (v) => (v == null ? null : +v.toFixed(2));
  * 其余战法要么次日开盘买、要么记录日买不到顺延次日，封板都不能抹掉次日的买入机会。
  */
 const BUY_TIMING_BY_STRATEGY = {
-  'first-board': 't_close_or_next_open',
+  'first-board': 't_next_open', // 【2026-12-11】打板改次日早盘 09:30-10:30 受控判定，不再降解成记录日收盘买
   'board-advance': 't_next_open',
   'trend-break': 't_next_open',
   'ma-bull': 't_next_open',
