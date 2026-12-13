@@ -74,6 +74,12 @@ const NORMAL_LIMIT = 60;
 const GAP_FILL_LIMIT = 240;
 /** /api/quote 单次上限（server/index.mjs slice(0, 200)） */
 const QUOTE_BATCH = 200;
+/**
+ * 【2026-12-13 C5 修复】sweep 互斥锁（模块级，两个入口共用）。
+ * setInterval 轮询与 visibilitychange 缺口回填可能并发触发；旧实现只锁隔夜候选同步，
+ * sweep 整体无锁 → 两个并发轮次可同时判 bought 重复写同一记录。此标志保证串行。
+ */
+let isSweeping = false;
 
 /**
  * 【2026-12-02 修复2】盘中破均线用日K缓存：同一票当日只拉一次。
@@ -192,6 +198,13 @@ function coarseFilter(groups: Map<string, CodeGroup>, quotes: Map<string, Quote>
   const directUnfilled: WinRateRecord[] = [];
   for (const [code, g] of groups) {
     const q = quotes.get(code);
+    // 【2026-12-13 C8 熔断消费】后端 applySmoothCheck 在切源价偏离>15% 时给 quote 打标；
+    // 命中则本轮对该票【买卖全部跳过】（不拉分钟线、不判未成交），防错价/除权假暴跌引发误判。
+    // 下一轮 quote 恢复正常（标记消失）自动重新纳入，无需额外状态。
+    if (q?.priceDeviationBlocked === true) {
+      console.warn(`[盘中监控] ${code} 切源价偏离 ${q.priceDeviationPct ?? '?'}%（${q.priceDeviationNote ?? '数据源异常'}），本周期熔断买卖判定`);
+      continue;
+    }
     let needFetch = false;
 
     // 卖出组：只要有一条可能已触发，就需要分钟线定序
@@ -480,6 +493,10 @@ export function useIntradayMonitor(): void {
 
     /** 一轮扫描：非交易时段直接跳过；/api/quote 粗筛 → 按 code 去重串行拉分钟线 → 判定 */
     const sweep = async (limit: number): Promise<void> => {
+      // 【C5】互斥锁：轮询与可见性回填两个入口共用；已有轮次在跑则直接跳过本轮
+      if (isSweeping) return;
+      isSweeping = true;
+      try {
       if (!isWithinTradingHours()) return;
       // 盘中隔夜候选即时落库（仅 14:55~15:00 窗口生效，其余时段零开销）
       await syncOvernightCandidates();
@@ -533,6 +550,10 @@ export function useIntradayMonitor(): void {
             entrySource: 'intraday',
           });
         }
+      }
+      } finally {
+        // 【C5】无论正常结束、early return 还是异常，都必须释放锁，否则后续轮询永久饿死
+        isSweeping = false;
       }
     };
 

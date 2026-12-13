@@ -30,6 +30,11 @@ export interface Quote {
   limitUpPrice: number | null;
   /** 量比：当前无免费通道提供 */
   volumeRatio: number | null;
+  /** 【2026-12-13 C8】切源价偏离>15% 熔断标记：命中时盘中监控跳过该票买卖判定 */
+  priceDeviationBlocked?: boolean;
+  /** 切源偏离百分比（%）与原因，供日志/复盘 */
+  priceDeviationPct?: number | null;
+  priceDeviationNote?: string;
   updatedAt: string;
   unitNotes?: string[];
 }

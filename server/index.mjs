@@ -20,7 +20,7 @@ import * as rankSrc from './sources/sina_rank.mjs';
 import { resolveTrack, sourceOrderFor, klineSourceOrderFor, TRACK } from './source-track.mjs';
 import {
   createHealthState, recordFailure, recordSuccess, onProbeResult, shouldProbe,
-  isSourceUsable, checkPriceDeviation, statusLabel, SOURCE_STATE,
+  isSourceUsable, checkPriceDeviation, shouldUpdatePriceBaseline, statusLabel, SOURCE_STATE,
 } from './source-health.mjs';
 import { runScreen, getCachedCtx, ensureCtx } from './screen.mjs';
 import { isKlineBatchValid } from './klineValidate.mjs';
@@ -131,10 +131,13 @@ function maybeProbeAll() {
 }
 
 /**
- * 【2026-12-02 阶段3】切源 15% 平滑校验：
+ * 【2026-12-02 阶段3 / 2026-12-13 C12 修复】切源 15% 平滑校验：
  *  - 若该票上一源价格存在、且本次新价偏离 >15% → 标 priceDeviationBlocked=true，
  *    调用方（盘中监控）须对该票本周期熔断买卖判定（防除权日假暴跌/数据源错价）；
- *  - 无论是否熔断，都用新价刷新快照（反推修正基准），下一周期恢复正常。
+ *  - 【C12】熔断时【绝不刷新基准】：旧实现无论是否偏离都用错价刷新 lastPriceBySource，
+ *    导致错价持续时下一周期偏离自动消失、熔断永久失效（背离反推修正的设计）。
+ *    现在打标记与更新基准是互斥两个分支：偏离>15% 只打标记保留旧基准，
+ *    下一周期仍以原基准对比；只有偏离<15%（含无基准/同源）才刷新基准。
  * 纯比对逻辑走 checkPriceDeviation；这里只负责快照读写（带副作用）。
  */
 function applySmoothCheck(rows, sourceId) {
@@ -144,16 +147,17 @@ function applySmoothCheck(rows, sourceId) {
     const price = row?.price;
     if (!code || !(price > 0)) continue;
     const prev = lastPriceBySource.get(code);
-    if (prev && prev.source !== sourceId) {
-      const verdict = checkPriceDeviation(price, prev.price, 0.15);
-      if (!verdict.safe) {
-        row.priceDeviationBlocked = true;
-        row.priceDeviationPct = verdict.deviation != null ? +(verdict.deviation * 100).toFixed(2) : null;
-        row.priceDeviationNote = verdict.reason;
-      }
+    const comparablePrev = prev && prev.source !== sourceId ? prev : null;
+    const verdict = comparablePrev ? checkPriceDeviation(price, comparablePrev.price, 0.15) : null;
+    if (verdict && !verdict.safe) {
+      row.priceDeviationBlocked = true;
+      row.priceDeviationPct = verdict.deviation != null ? +(verdict.deviation * 100).toFixed(2) : null;
+      row.priceDeviationNote = verdict.reason;
     }
-    // 用新价刷新快照（无论是否熔断，下一周期以新价为基准）
-    lastPriceBySource.set(code, { price, source: sourceId, at: now });
+    // 【C12】互斥分支：熔断(verdict.safe=false) → 保留旧基准；正常/无基准 → 才刷新快照
+    if (shouldUpdatePriceBaseline(prev, verdict)) {
+      lastPriceBySource.set(code, { price, source: sourceId, at: now });
+    }
   }
   return rows;
 }

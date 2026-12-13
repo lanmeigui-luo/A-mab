@@ -3463,6 +3463,95 @@ async function runSourceHealthAssertion() {
     const ty = fs.readFileSync('src/domain/types.ts', 'utf8');
     check(ty.includes("state: 'HEALTHY' | 'DOWN' | 'HALF_OPEN'"), 'HealthInfo 类型含三态');
   }
+
+  section('熔断基准 H6（C12）：熔断时保留旧基准，不刷新（真实 ESM 纯函数）');
+  {
+    // C12 核心：偏离>15% 时 shouldUpdatePriceBaseline=false → 保留旧基准，下一周期仍按原基准比对
+    const bad = H.checkPriceDeviation(8.4, 10, 0.15); // -16%
+    check(bad.safe === false, '偏离16% → 熔断');
+    check(H.shouldUpdatePriceBaseline({ price: 10, source: 'tencent' }, bad) === false,
+      '【C12】熔断 → 不刷新基准（保留旧价10，杜绝错价自我修正）');
+    const ok = H.checkPriceDeviation(10.5, 10, 0.15); // +5%
+    check(H.shouldUpdatePriceBaseline({ price: 10, source: 'tencent' }, ok) === true,
+      '偏离<15% → 正常刷新基准');
+    check(H.shouldUpdatePriceBaseline(null, bad) === true, '无旧基准 → 首次记录允许刷新');
+    // 同源不比对：verdict=null → 刷新
+    check(H.shouldUpdatePriceBaseline({ price: 10, source: 'tencent' }, null) === true,
+      '同源连续价（无 verdict）→ 刷新基准');
+    // 价格非法也熔断 → 不刷新
+    const illegal = H.checkPriceDeviation(null, 10, 0.15);
+    check(H.shouldUpdatePriceBaseline({ price: 10, source: 'sina' }, illegal) === false,
+      '新价非法 → 熔断且不刷新基准');
+    // 接线：applySmoothCheck 真用了纯函数，且打标与刷新互斥
+    const idx = fs.readFileSync('server/index.mjs', 'utf8');
+    check(idx.includes('shouldUpdatePriceBaseline(prev, verdict)'), 'applySmoothCheck 调用 C12 纯函数');
+    check(/if \(shouldUpdatePriceBaseline\(prev, verdict\)\) \{\s*lastPriceBySource\.set/.test(idx),
+      '基准刷新被纯函数结果守卫（熔断分支不执行 set）');
+    check(idx.includes('shouldUpdatePriceBaseline, statusLabel'), 'index.mjs 正确导入 C12 纯函数');
+  }
+}
+
+// ───────── 2026-12-13 C5/C8 并发与熔断消费 ─────────
+function runConcurrencyGuardAssertion() {
+  section('并发 C5：sweep 互斥锁（静态接线 + 锁语义模拟）');
+  {
+    const mon = fs.readFileSync('src/hooks/useIntradayMonitor.ts', 'utf8');
+    check(/let isSweeping = false;/.test(mon), '模块级 isSweeping 标志存在');
+    check(mon.includes('if (isSweeping) return;'), 'sweep 首行判断：正在跑则直接返回');
+    check(mon.includes('isSweeping = true;') && mon.includes('isSweeping = false;'),
+      '进入置 true / 结束置 false');
+    // try...finally 包裹：定位 sweep 内 try 与 finally
+    const sweepStart = mon.indexOf('const sweep = async');
+    const sweepEnd = mon.indexOf('/** 回到前台');
+    const sweepBody = mon.slice(sweepStart, sweepEnd);
+    check(sweepBody.includes('try {') && sweepBody.includes('} finally {'),
+      'sweep 主体用 try...finally 包裹（early return / 异常都释放锁）');
+    check(sweepBody.indexOf('if (isSweeping) return;') < sweepBody.indexOf('try {'),
+      '锁判断在 try 之前（不会误释放别人的锁）');
+    // 模拟锁语义：并发两次调用，第二次被挡住
+    let sweeping = false;
+    const fakeSweep = (): 'ran' | 'skipped' => {
+      if (sweeping) return 'skipped';
+      sweeping = true;
+      try { return 'ran'; } finally { sweeping = false; }
+    };
+    check(fakeSweep() === 'ran' && fakeSweep() === 'ran', '串行的两轮都正常执行');
+    let outer = 'none';
+    const nested = (): void => { outer = fakeSweep(); };
+    const holdingFake = (): void => {
+      if (sweeping) return;
+      sweeping = true;
+      try { nested(); } finally { sweeping = false; }
+    };
+    holdingFake();
+    check(outer === 'skipped', '模拟并发：外层持锁时内层 sweep 被跳过（C5 语义）');
+  }
+
+  section('熔断消费 C8：前端跳过脏标记票 + Console 警告（静态接线）');
+  {
+    const mon = fs.readFileSync('src/hooks/useIntradayMonitor.ts', 'utf8');
+    check(mon.includes('q?.priceDeviationBlocked === true'), 'coarseFilter 检查 priceDeviationBlocked 脏标记');
+    check(mon.includes('console.warn'), '命中时打印 Console 警告');
+    // 检查 continue 紧跟在熔断分支里：跳过该 code 全部买卖判定
+    const markIdx = mon.indexOf('q?.priceDeviationBlocked === true');
+    const seg = mon.slice(markIdx, markIdx + 400);
+    check(seg.includes('continue;'), '命中脏标记 → continue（不拉分钟线，买卖全跳过）');
+    check(seg.includes('priceDeviationPct') && seg.includes('priceDeviationNote'),
+      '警告含偏离百分比与原因，便于复盘');
+    // Quote 类型声明字段（get<QuoteResponse> 泛型透传，运行时字段自动保留）
+    const ty = fs.readFileSync('src/domain/types.ts', 'utf8');
+    check(ty.includes('priceDeviationBlocked?: boolean'), 'Quote 类型声明熔断字段');
+    check(ty.includes('priceDeviationPct?: number | null') && ty.includes('priceDeviationNote?: string'),
+      'Quote 类型声明偏离详情字段');
+    const svc = fs.readFileSync('src/services/market.ts', 'utf8');
+    check(svc.includes("get<QuoteResponse>("), 'marketApi.quotes 用泛型透传（运行时字段不丢失）');
+    // 模拟脏标记消费：带标记的 quote 命中即跳过，干净 quote 放行
+    const blockedQuote: any = { priceDeviationBlocked: true, priceDeviationPct: 20 };
+    const cleanQuote: any = { price: 10 };
+    const decide = (q: any): 'skip' | 'pass' => q?.priceDeviationBlocked === true ? 'skip' : 'pass';
+    check(decide(blockedQuote) === 'skip' && decide(cleanQuote) === 'pass',
+      '脏标记票跳过 / 干净票放行（C8 语义）');
+  }
 }
 
 // ───────── 三处实盘常识修复（2026-12-02） ─────────
@@ -5236,6 +5325,7 @@ async function main() {
   await runSourceTrackAssertion();
   await runTdxAdaptAssertion();
   await runSourceHealthAssertion();
+  runConcurrencyGuardAssertion();
   runThreeRealismFixesAssertion();
   runCapabilityMatrixAssertion();
   runWatchAddedPriceAssertion();

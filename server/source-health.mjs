@@ -149,6 +149,20 @@ export function checkPriceDeviation(newPrice, oldPrice, threshold = 0.15) {
   return { safe: true, deviation, reason: null };
 }
 
+/**
+ * 【2026-12-13 C12】熔断时基准价是否刷新（纯函数，可离线验收）。
+ * 返回 true 才允许用新价更新 lastPriceBySource。规则：
+ *  - 无可比基准（prev=null / 同源）→ true（首次记录或同源连续价，正常刷新）；
+ *  - 有 verdict 且 safe=false（偏离>15% 或价格非法）→ false（熔断：保留旧基准，
+ *    下一周期继续以原基准对比，避免错价持续时下一周期偏离自动消失、熔断永久失效）；
+ *  - verdict.safe=true → true。
+ */
+export function shouldUpdatePriceBaseline(prev, verdict) {
+  if (!prev) return true;
+  if (verdict && verdict.safe === false) return false;
+  return true;
+}
+
 /** 状态文案（UI 展示） */
 export function statusLabel(id, s) {
   if (s.state === SOURCE_STATE.DOWN) return `${id}已降级（备源接管）`;
