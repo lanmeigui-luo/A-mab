@@ -16,6 +16,7 @@ import {
 } from '../domain/winrate';
 import { shouldShowIntradayUnfilled } from '../lib/trade-consistency';
 import { floatingReturnPct } from '../lib/floating-return';
+import { tradingDaysBetween } from '../lib/winrate-minute';
 import { paginate } from '../lib/paginate';
 import { Pagination } from './Pagination';
 import { filterByToolbar } from '../lib/record-filters';
@@ -30,6 +31,17 @@ import {
 
 /** 'recorded' 为展示层分类（已记录/待买入），不是数据层 TradeStatus */
 type StatusFilter = 'all' | TradeViewCategory;
+
+/** 本地日历日 YYYY-MM-DD（不用 toISOString，避免 GMT+8 凌晨 UTC 日期偏移一天） */
+function localDay(d = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** 展示行 = 原始记录 + 派生排序值（持仓浮盈 / 动态持有天数），排序与渲染共用同一份值 */
+type DisplayRow = WinRateRecord & { _sortReturnPct: number | null; _sortHoldDays: number | null };
 
 interface Props {
   /** 已按页面筛选（战法/时间/来源/持有周期）过滤后的记录 */
@@ -182,10 +194,23 @@ export function WinRateTradeTable({ records, onSelect }: Props) {
     r = r.filter(
       (x) => !(placeholderKind(x) === 'snapshot_missing' && realDates.has(x.date)),
     );
-    // 【2026-12-14】全表头排序：作用于过滤后、分页切片前的完整数据集；
+    // 【2026-12-14 修复】先派生展示值再排序：持仓(open + buyDate)的收益率是前端用实时现价算的浮盈、
+    // 持有天数是「今天 - buyDate」，底层 trade.returnPct / trade.holdDays 为 null。
+    // 派生值与渲染共用同一份（DisplayRow._sortReturnPct / _sortHoldDays），杜绝「显示浮盈、排序读 null」。
+    const today = localDay();
+    const displayRows: DisplayRow[] = r.map((x) => {
+      const isHolding = x.trade.status === 'open' && x.trade.buyDate != null;
+      const live = isHolding ? priceByCode.get(toFullCode(x.code)) : undefined;
+      return {
+        ...x,
+        _sortReturnPct: isHolding ? floatingReturnPct(x.trade.buyPrice, live) : null,
+        _sortHoldDays: isHolding ? tradingDaysBetween(x.trade.buyDate as string, today) : null,
+      };
+    });
+    // 全表头排序：作用于过滤+派生后、分页切片前的完整数据集；
     // 空值恒沉底、确定性 tie-break 均由纯函数保证（见 trade-table-sort.ts）。
-    return sortTradeRecords(r, sortState.key, sortState.order);
-  }, [records, statusFilter, sortState, searchKeyword, filterStrategy, filterDate]);
+    return sortTradeRecords(displayRows, sortState.key, sortState.order);
+  }, [records, statusFilter, sortState, searchKeyword, filterStrategy, filterDate, priceByCode]);
 
   // rows 已是全局排序后的完整集（默认日期降序，最新在第 1 页），此处只做分页切片。
   const pageSlice = useMemo(() => paginate(rows, page, pageSize), [rows, page, pageSize]);
@@ -293,14 +318,11 @@ export function WinRateTradeTable({ records, onSelect }: Props) {
             </thead>
             <tbody>
               {pageRows.map((r) => {
-                const ret = r.trade.returnPct;
                 const category = tradeViewCategory(r);
-                // 持仓记录：用批量行情里的实时现价算浮动收益率；无现价回退 '—'
-                const isFloating = r.trade.status === 'open' && r.trade.buyPrice != null;
-                const livePrice = isFloating ? priceByCode.get(toFullCode(r.code)) : undefined;
-                const displayRet = isFloating
-                  ? floatingReturnPct(r.trade.buyPrice, livePrice)
-                  : ret;
+                // 【2026-12-14 修复】展示值直接取排序前算好的派生字段，与排序输入严格同源；
+                // 持仓 = 浮盈(实时现价)，已平仓 = 底层 returnPct。无现价时浮盈为 null → '—'。
+                const isFloating = r.trade.status === 'open' && r.trade.buyDate != null;
+                const displayRet = isFloating ? r._sortReturnPct : r.trade.returnPct;
                 const anomalies = r.trade.anomalies.map((a) => ANOMALY_LABELS[a]).join('、');
                 return (
                   <tr
@@ -344,7 +366,10 @@ export function WinRateTradeTable({ records, onSelect }: Props) {
                         return tp == null ? '—' : tp.toFixed(2);
                       })()}
                     </td>
-                    <td className="num mono">{r.trade.holdDays == null ? '—' : r.trade.holdDays}</td>
+                    {/* 【2026-12-14 修复】持仓持有天数用派生值（今天 - buyDate），与排序同源；已平仓读底层 */}
+                    <td className="num mono">
+                      {(isFloating ? r._sortHoldDays : r.trade.holdDays) ?? '—'}
+                    </td>
                     <td
                       className={`num mono ${
                         displayRet == null ? '' : displayRet >= 0 ? 'ret-pos' : 'ret-neg'

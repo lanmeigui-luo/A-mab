@@ -3504,6 +3504,8 @@ function runTradeTableSortAssertion() {
   ): TradeSortRow => ({
     id, date, code, strategyName: o.strategyName ?? '首板打板',
     target1: o.target1 ?? null, target2: o.target2 ?? null, stop: o.stop ?? null,
+    // 派生字段透传（持仓浮盈/持有天数场景用）
+    _sortReturnPct: o._sortReturnPct ?? null, _sortHoldDays: o._sortHoldDays ?? null,
     trade: {
       status: o.trade?.status ?? 'closed',
       buyDate: o.trade?.buyDate ?? null, sellDate: o.trade?.sellDate ?? null,
@@ -3595,13 +3597,88 @@ function runTradeTableSortAssertion() {
     sortTradeRecords(rows, 'buyPrice', 'asc');
     check(rows.map((r) => r.id).join(',') === orig, '不修改原数组');
     const comp = fs.readFileSync('src/components/WinRateTradeTable.tsx', 'utf8');
-    check(comp.includes('sortTradeRecords(r, sortState.key, sortState.order)'), '排序作用于过滤后的完整 r（切片前）');
+    check(comp.includes('sortTradeRecords(displayRows, sortState.key, sortState.order)'),
+      '排序作用于过滤+派生后的完整 displayRows（切片前）');
     check(comp.includes('paginate(rows, page, pageSize)'), '分页切片在排序之后');
     check(comp.includes('filterDate, sortState]'), '排序状态变化重置分页回第 1 页');
     check((comp.match(/toggleSort\('/g) ?? []).length === 10, '10 个表头绑定点击排序');
     check((comp.match(/className="num wr-th-sort"/g) ?? []).length === 5 &&
       (comp.match(/className="wr-th-sort"/g) ?? []).length === 5,
       '可排列表头 class 接线完整（5 数字列 + 5 文本列 = 10 列）');
+  }
+
+  section('交易明细排序 T6（核心修复）：持仓中按浮盈降序 + 动态持有天数');
+  {
+    // 持仓记录底层 trade.returnPct / holdDays 均为 null，展示/排序必须走派生值
+    const holding = (id: string, ret: number | null, days: number | null): TradeSortRow =>
+      mk(id, '2026-12-14', '600010', {
+        trade: { status: 'open', buyDate: '2026-12-10', buyPrice: 10 },
+        _sortReturnPct: ret, _sortHoldDays: days,
+      } as any);
+    const hs = [
+      holding('h1', 0.65, 2),
+      holding('h2', 1.93, 4),
+      holding('h3', 1.99, 5),
+    ];
+    const desc = sortTradeRecords(hs, 'returnPct', 'desc');
+    check(desc.map((r) => r.id).join(',') === 'h3,h2,h1',
+      `持仓浮盈降序：+1.99 > +1.93 > +0.65（实际 ${desc.map((r) => r.id).join(',')}）`);
+    const asc = sortTradeRecords(hs, 'returnPct', 'asc');
+    check(asc.map((r) => r.id).join(',') === 'h1,h2,h3', '持仓浮盈升序：+0.65 < +1.93 < +1.99');
+    check(sortTradeRecords(hs, 'holdDays', 'desc').map((r) => r.id).join(',') === 'h3,h2,h1',
+      '持仓持有天数降序用派生值');
+    // 空浮盈（现价未拉到）沉底，不随翻转冒头
+    const withNull = [holding('h4', null, 3), ...hs];
+    check(sortTradeRecords(withNull, 'returnPct', 'desc').slice(-1)[0].id === 'h4',
+      '持仓无现价(浮盈 null)降序沉底');
+    check(sortTradeRecords(withNull, 'returnPct', 'asc').slice(-1)[0].id === 'h4',
+      '持仓无现价(浮盈 null)升序仍沉底');
+    // 派生值优先、底层回退
+    check(tradeSortValue(holding('h5', 2.5, 3), 'returnPct') === 2.5, '有派生值时优先用派生浮盈');
+    check(tradeSortValue(mk('h6', '2026-12-14', '600011', { trade: { status: 'closed', returnPct: 7, holdDays: 3 } }), 'returnPct') === 7,
+      '无派生值回退底层 returnPct（已平仓零回归）');
+    // 组件接线：派生 + 展示同源 + 现价进依赖
+    const comp = fs.readFileSync('src/components/WinRateTradeTable.tsx', 'utf8');
+    check(comp.includes('_sortReturnPct: isHolding ? floatingReturnPct('), '浮盈派生值用 floatingReturnPct');
+    check(comp.includes('_sortHoldDays: isHolding ? tradingDaysBetween('), '持有天数派生值用 tradingDaysBetween');
+    check(comp.includes('filterDate, priceByCode]'), '现价更新进 rows 依赖（浮盈变化重排）');
+    check(comp.includes('const displayRet = isFloating ? r._sortReturnPct : r.trade.returnPct'),
+      '展示收益率与排序值同源（派生字段）');
+    check(comp.includes('r._sortHoldDays : r.trade.holdDays'), '持有天数展示用派生值，不再恒 —');
+  }
+
+  section('交易明细排序 T7：其余列自查（日期/代码/空值/文本字典序）');
+  {
+    // ① 日期升降序精准（actionDate 三口径：closed→sellDate / open→buyDate / else date）
+    const d1 = sortTradeRecords(rows, 'date', 'asc');
+    const d2 = sortTradeRecords(rows, 'date', 'desc');
+    check(d1[0].id === 'd' && d1[d1.length - 1].id === 'b', '日期升序：11-30 → 12-01 → 12-02 → 12-03');
+    check(d2[0].id === 'b' && d2[d2.length - 1].id === 'd', '日期降序严格反转');
+    // ② 股票代码字符串序：000001 < 600000 < 600001
+    const codes = [
+      mk('s1', '2026-12-01', '600000'),
+      mk('s2', '2026-12-01', '000001'),
+      mk('s3', '2026-12-01', '600001'),
+    ];
+    check(sortTradeRecords(codes, 'stockCode', 'asc').map((r) => r.code).join(',') === '000001,600000,600001',
+      '代码升序按字符串：000001 在 600000 前');
+    check(sortTradeRecords(codes, 'stockCode', 'desc').map((r) => r.code).join(',') === '600001,600000,000001',
+      '代码降序按字符串');
+    // ③ 未成交/持仓空的买卖价、触发价沉底
+    const empty = mk('e', '2026-12-01', '600099', { trade: { status: 'invalid' } });
+    const withEmpty = [empty, ...rows];
+    for (const key of ['buyPrice', 'sellPrice', 'triggerPrice'] as const) {
+      check(sortTradeRecords(withEmpty, key, 'desc').slice(-1)[0].id === 'e', `${key} 降序空值沉底`);
+      check(sortTradeRecords(withEmpty, key, 'asc').slice(-1)[0].id === 'e', `${key} 升序空值沉底`);
+    }
+    // ④ 文本字典序（UTF-16 码点）：战法/卖出原因/状态
+    const strAsc = sortTradeRecords(rows, 'strategyName', 'asc').map((r) => r.strategyName);
+    check(strAsc.every((v, i) => i === 0 || strAsc[i - 1]! <= v!), '战法升序单调不减（字典序）');
+    const reasonAsc = sortTradeRecords(rows, 'sellReason', 'asc').map((r) => r.trade.sellReason);
+    check(reasonAsc[0] === 'stop_loss' && reasonAsc.slice(-1)[0] == null,
+      '卖出原因升序：stop_loss < target1，空原因(null)沉底');
+    const statusAsc = sortTradeRecords(rows, 'status', 'asc').map((r) => r.trade.status);
+    check(statusAsc.every((v, i) => i === 0 || statusAsc[i - 1]! <= v!), '状态升序单调不减（字典序）');
   }
 }
 

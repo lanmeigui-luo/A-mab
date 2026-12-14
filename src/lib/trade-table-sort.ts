@@ -54,6 +54,14 @@ export interface TradeSortRow {
     returnPct?: number | null;
     sellReason?: string | null;
   };
+  /**
+   * 【2026-12-14 修复】展示层派生值：持仓中(open)的收益率是前端用实时现价算的浮盈、
+   * 持有天数是「今天 - buyDate」，底层 trade.returnPct / trade.holdDays 均为 null。
+   * 组件在排序前把它们算好写入这两个字段，展示与排序共用同一份值，杜绝「显示浮盈、排序读 null」漂移。
+   * 仅当为有限数时优先采用；否则回退底层字段（老数据/非持仓零回归）。
+   */
+  _sortReturnPct?: number | null;
+  _sortHoldDays?: number | null;
 }
 
 /** 第一列「日期」的实际动作发生日（与展示层 actionDate 同口径，避免排序与显示漂移） */
@@ -93,8 +101,9 @@ export function tradeSortValue(r: TradeSortRow, key: TradeSortKey): SortValue {
     case 'buyPrice': return num(r.trade.buyPrice);
     case 'sellPrice': return num(r.trade.sellPrice);
     case 'triggerPrice': return num(triggerPrice(r));
-    case 'holdDays': return num(r.trade.holdDays);
-    case 'returnPct': return num(r.trade.returnPct);
+    // 优先用展示层派生值（持仓浮盈 / 动态持有天数），无有效派生值时回退底层字段
+    case 'holdDays': return num(r._sortHoldDays) ?? num(r.trade.holdDays);
+    case 'returnPct': return num(r._sortReturnPct) ?? num(r.trade.returnPct);
     case 'sellReason': return text(r.trade.sellReason);
     case 'status': return text(viewCategoryText(r));
     default: return null;
