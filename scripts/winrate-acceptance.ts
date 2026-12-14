@@ -129,6 +129,7 @@ import {
   sortTradeRecords, nextTradeSort, tradeSortArrow, tradeSortValue, DEFAULT_TRADE_SORT,
   type TradeSortRow,
 } from '../src/lib/trade-table-sort';
+import { getVisibleColumns, HIDEABLE_COLUMNS, type ColumnRow } from '../src/lib/visible-columns';
 import {
   reconcilePlaceholderConflicts, countPlaceholderConflicts, isNoSignalPlaceholder,
 } from '../src/lib/placeholder-reconcile';
@@ -3682,6 +3683,86 @@ function runTradeTableSortAssertion() {
   }
 }
 
+// ───────── 交易明细全空列自动隐藏（2026-12-14） ─────────
+function runVisibleColumnsAssertion() {
+  const mkRow = (o: Partial<ColumnRow> & Partial<ColumnRow['trade']> = {}): ColumnRow => ({
+    date: o.date ?? '2026-12-14', code: o.code ?? '600001',
+    target1: o.target1 ?? null, target2: o.target2 ?? null, stop: o.stop ?? null,
+    _sortReturnPct: o._sortReturnPct ?? null, _sortHoldDays: o._sortHoldDays ?? null,
+    trade: {
+      status: o.trade?.status ?? 'invalid',
+      buyDate: o.trade?.buyDate ?? null,
+      sellReason: o.trade?.sellReason ?? null,
+      buyPrice: o.trade?.buyPrice ?? null,
+      sellPrice: o.trade?.sellPrice ?? null,
+      holdDays: o.trade?.holdDays ?? null,
+      returnPct: o.trade?.returnPct ?? null,
+      anomalies: o.trade?.anomalies ?? [],
+      intradayEntryResolved: o.trade?.intradayEntryResolved ?? null,
+      monitorBought: o.trade?.monitorBought ?? false,
+      monitorClosed: o.trade?.monitorClosed ?? false,
+      entrySource: o.trade?.entrySource ?? null,
+      excludedFromStats: o.trade?.excludedFromStats ?? false,
+      ruleVersion: o.trade?.ruleVersion ?? null,
+    },
+  });
+
+  section('可见列 V1：全空记录集 → 可隐藏列全部隐藏、强制列恒显示');
+  {
+    // signalDate 展示口径：closed 且无 buyDate 才显示 '—'；其余状态回退记录日恒非空
+    const v = getVisibleColumns([
+      mkRow({ trade: { status: 'closed' } }),
+      mkRow({ code: '600002', trade: { status: 'closed' } }),
+    ]);
+    check(HIDEABLE_COLUMNS.every((k) => v[k] === false),
+      `9 个可隐藏列在全空集下全部 false（实际 ${HIDEABLE_COLUMNS.filter((k) => v[k]).join(',') || '无'}）`);
+    check(v.date && v.strategyName && v.stockCode && v.ruleNote && v.status,
+      '日期/战法/股票/执行规则/状态 5 个强制列恒 true');
+  }
+
+  section('可见列 V2：有值记录集 → 对应列显示');
+  {
+    const v = getVisibleColumns([
+      mkRow({ target1: 12, trade: { status: 'closed', sellReason: 'target1', buyPrice: 10, sellPrice: 12,
+        holdDays: 3, returnPct: 20, buyDate: '2026-12-01', anomalies: ['high_open_unfilled'],
+        monitorBought: true } }),
+      mkRow({ trade: { status: 'invalid', sellReason: 'stop_loss' }, target2: 11 }),
+    ]);
+    check(v.buyPrice && v.sellPrice && v.holdDays && v.returnPct, '数值列有值 → 显示');
+    check(v.triggerPrice, '触发价有值（target1/stop）→ 显示');
+    check(v.sellReason && v.anomalies && v.tags, '卖出原因/异常标注/标记有值 → 显示');
+    check(v.signalDate, '信号日有值 → 显示');
+  }
+
+  section('可见列 V3：持仓派生值参与判定 + 0/负数不被误判为空');
+  {
+    const hold = mkRow({ trade: { status: 'open', buyDate: '2026-12-10', buyPrice: 10 },
+      _sortReturnPct: 1.93, _sortHoldDays: 4 });
+    const v = getVisibleColumns([hold]);
+    check(v.returnPct && v.holdDays, '持仓无底层 returnPct/holdDays 但派生值有值 → 列显示');
+    const zero = getVisibleColumns([mkRow({ trade: { status: 'closed', returnPct: 0, holdDays: 0 } })]);
+    check(zero.returnPct && zero.holdDays, '收益率 0 / 持有天数 0 是有效数据 → 显示');
+    const neg = getVisibleColumns([mkRow({ trade: { status: 'closed', returnPct: -5.5 } })]);
+    check(neg.returnPct, '负收益率（浮亏）是有效数据 → 显示');
+    const noQuote = getVisibleColumns([mkRow({ trade: { status: 'open', buyDate: '2026-12-10' } })]);
+    check(!noQuote.returnPct && !noQuote.holdDays, '持仓无现价（派生值 null）→ 收益率/持有天数隐藏');
+  }
+
+  section('可见列 V4：空集 + 组件分页前判定接线');
+  {
+    const v = getVisibleColumns([]);
+    check(HIDEABLE_COLUMNS.every((k) => v[k] === false) && v.date,
+      '空集：可隐藏列全 false、强制列仍 true');
+    check(getVisibleColumns(null).date === true && getVisibleColumns(undefined).tags === false,
+      'null/undefined 安全（不抛错）');
+    const comp = fs.readFileSync('src/components/WinRateTradeTable.tsx', 'utf8');
+    check(comp.includes('const visibleCols = useMemo(() => getVisibleColumns(rows), [rows])'),
+      '判定基于完整 rows（过滤后、分页前）');
+    check((comp.match(/\{visibleCols\.\w+ &&/g) ?? []).length >= 15,
+      'thead/tbody 均按 visibleCols 条件渲染（9 列 × 2 处 = 18）');
+  }
+}
+
 // ───────── 2026-12-13 C5/C8 并发与熔断消费 ─────────
 function runConcurrencyGuardAssertion() {
   section('并发 C5：sweep 互斥锁（静态接线 + 锁语义模拟）');
@@ -5518,6 +5599,7 @@ async function main() {
   await runSourceHealthAssertion();
   runConcurrencyGuardAssertion();
   runTradeTableSortAssertion();
+  runVisibleColumnsAssertion();
   runThreeRealismFixesAssertion();
   runCapabilityMatrixAssertion();
   runWatchAddedPriceAssertion();

@@ -28,6 +28,7 @@ import {
   sortTradeRecords, nextTradeSort, tradeSortArrow, DEFAULT_TRADE_SORT,
   type TradeSortKey, type TradeSortState,
 } from '../lib/trade-table-sort';
+import { getVisibleColumns } from '../lib/visible-columns';
 
 /** 'recorded' 为展示层分类（已记录/待买入），不是数据层 TradeStatus */
 type StatusFilter = 'all' | TradeViewCategory;
@@ -212,6 +213,10 @@ export function WinRateTradeTable({ records, onSelect }: Props) {
     return sortTradeRecords(displayRows, sortState.key, sortState.order);
   }, [records, statusFilter, sortState, searchKeyword, filterStrategy, filterDate, priceByCode]);
 
+  // 【2026-12-14】全空列自动隐藏：判断基于过滤+派生后的完整 rows（分页前），
+  // 翻页不会引起列跳动；强制列（日期/战法/股票/执行规则/状态）恒显示。
+  const visibleCols = useMemo(() => getVisibleColumns(rows), [rows]);
+
   // rows 已是全局排序后的完整集（默认日期降序，最新在第 1 页），此处只做分页切片。
   const pageSlice = useMemo(() => paginate(rows, page, pageSize), [rows, page, pageSize]);
   const pageRows = pageSlice.rows;
@@ -289,31 +294,43 @@ export function WinRateTradeTable({ records, onSelect }: Props) {
                 <th className="wr-th-sort" onClick={() => toggleSort('stockCode')}>
                   股票{sortMark('stockCode')}
                 </th>
-                <th>信号 / 判定日</th>
-                <th className="num wr-th-sort" onClick={() => toggleSort('buyPrice')}>
-                  买入价{sortMark('buyPrice')}
-                </th>
-                <th className="num wr-th-sort" onClick={() => toggleSort('sellPrice')}>
-                  卖出价{sortMark('sellPrice')}
-                </th>
-                <th className="num wr-th-sort" onClick={() => toggleSort('triggerPrice')}>
-                  触发价{sortMark('triggerPrice')}
-                </th>
-                <th className="num wr-th-sort" onClick={() => toggleSort('holdDays')}>
-                  持有天数{sortMark('holdDays')}
-                </th>
-                <th className="num wr-th-sort" onClick={() => toggleSort('returnPct')}>
-                  收益率{sortMark('returnPct')}
-                </th>
-                <th className="wr-th-sort" onClick={() => toggleSort('sellReason')}>
-                  卖出原因{sortMark('sellReason')}
-                </th>
+                {visibleCols.signalDate && <th>信号 / 判定日</th>}
+                {visibleCols.buyPrice && (
+                  <th className="num wr-th-sort" onClick={() => toggleSort('buyPrice')}>
+                    买入价{sortMark('buyPrice')}
+                  </th>
+                )}
+                {visibleCols.sellPrice && (
+                  <th className="num wr-th-sort" onClick={() => toggleSort('sellPrice')}>
+                    卖出价{sortMark('sellPrice')}
+                  </th>
+                )}
+                {visibleCols.triggerPrice && (
+                  <th className="num wr-th-sort" onClick={() => toggleSort('triggerPrice')}>
+                    触发价{sortMark('triggerPrice')}
+                  </th>
+                )}
+                {visibleCols.holdDays && (
+                  <th className="num wr-th-sort" onClick={() => toggleSort('holdDays')}>
+                    持有天数{sortMark('holdDays')}
+                  </th>
+                )}
+                {visibleCols.returnPct && (
+                  <th className="num wr-th-sort" onClick={() => toggleSort('returnPct')}>
+                    收益率{sortMark('returnPct')}
+                  </th>
+                )}
+                {visibleCols.sellReason && (
+                  <th className="wr-th-sort" onClick={() => toggleSort('sellReason')}>
+                    卖出原因{sortMark('sellReason')}
+                  </th>
+                )}
                 <th>执行规则</th>
                 <th className="wr-th-sort" onClick={() => toggleSort('status')}>
                   状态{sortMark('status')}
                 </th>
-                <th>异常标注</th>
-                <th>标记</th>
+                {visibleCols.anomalies && <th>异常标注</th>}
+                {visibleCols.tags && <th>标记</th>}
               </tr>
             </thead>
             <tbody>
@@ -344,43 +361,57 @@ export function WinRateTradeTable({ records, onSelect }: Props) {
                       <span className="wr-stock">{r.name}</span>
                       <span className="wr-code">{r.code}</span>
                     </td>
-                    <td
-                      className="mono"
-                      title={
-                        r.trade.status === 'invalid' && !r.trade.invalidDate
-                          ? '老数据未落盘判定日，此处显示记录日'
-                          : undefined
-                      }
-                    >
-                      {signalDate(r) ?? '—'}
-                    </td>
-                    <td className="num mono">
-                      {r.trade.buyPrice == null ? '—' : r.trade.buyPrice.toFixed(2)}
-                    </td>
-                    <td className="num mono">
-                      {r.trade.sellPrice == null ? '—' : r.trade.sellPrice.toFixed(2)}
-                    </td>
-                    <td className="num mono">
-                      {(() => {
-                        const tp = tradeTriggerPrice(r);
-                        return tp == null ? '—' : tp.toFixed(2);
-                      })()}
-                    </td>
+                    {visibleCols.signalDate && (
+                      <td
+                        className="mono"
+                        title={
+                          r.trade.status === 'invalid' && !r.trade.invalidDate
+                            ? '老数据未落盘判定日，此处显示记录日'
+                            : undefined
+                        }
+                      >
+                        {signalDate(r) ?? '—'}
+                      </td>
+                    )}
+                    {visibleCols.buyPrice && (
+                      <td className="num mono">
+                        {r.trade.buyPrice == null ? '—' : r.trade.buyPrice.toFixed(2)}
+                      </td>
+                    )}
+                    {visibleCols.sellPrice && (
+                      <td className="num mono">
+                        {r.trade.sellPrice == null ? '—' : r.trade.sellPrice.toFixed(2)}
+                      </td>
+                    )}
+                    {visibleCols.triggerPrice && (
+                      <td className="num mono">
+                        {(() => {
+                          const tp = tradeTriggerPrice(r);
+                          return tp == null ? '—' : tp.toFixed(2);
+                        })()}
+                      </td>
+                    )}
                     {/* 【2026-12-14 修复】持仓持有天数用派生值（今天 - buyDate），与排序同源；已平仓读底层 */}
-                    <td className="num mono">
-                      {(isFloating ? r._sortHoldDays : r.trade.holdDays) ?? '—'}
-                    </td>
-                    <td
-                      className={`num mono ${
-                        displayRet == null ? '' : displayRet >= 0 ? 'ret-pos' : 'ret-neg'
-                      }${isFloating ? ' wr-floating' : ''}`}
-                      title={isFloating ? '浮动盈亏（基于实时现价，30 秒刷新）' : '最终收益率'}
-                    >
-                      {displayRet == null
-                        ? '—'
-                        : `${isFloating && displayRet > 0 ? '+' : ''}${displayRet.toFixed(2)}%`}
-                    </td>
-                    <td>{placeholderKind(r) ? '—' : SELL_REASON_LABELS[r.trade.sellReason]}</td>
+                    {visibleCols.holdDays && (
+                      <td className="num mono">
+                        {(isFloating ? r._sortHoldDays : r.trade.holdDays) ?? '—'}
+                      </td>
+                    )}
+                    {visibleCols.returnPct && (
+                      <td
+                        className={`num mono ${
+                          displayRet == null ? '' : displayRet >= 0 ? 'ret-pos' : 'ret-neg'
+                        }${isFloating ? ' wr-floating' : ''}`}
+                        title={isFloating ? '浮动盈亏（基于实时现价，30 秒刷新）' : '最终收益率'}
+                      >
+                        {displayRet == null
+                          ? '—'
+                          : `${isFloating && displayRet > 0 ? '+' : ''}${displayRet.toFixed(2)}%`}
+                      </td>
+                    )}
+                    {visibleCols.sellReason && (
+                      <td>{placeholderKind(r) ? '—' : SELL_REASON_LABELS[r.trade.sellReason]}</td>
+                    )}
                     <td className="wr-rule-note">
                       {(() => {
                         const pk = placeholderKind(r);
@@ -405,28 +436,30 @@ export function WinRateTradeTable({ records, onSelect }: Props) {
                           : TRADE_VIEW_STATUS_LABELS[category]}
                       </span>
                     </td>
-                    <td className="wr-anom">{anomalies || '—'}</td>
-                    <td className="wr-tags">
-                      {r.trade.monitorBought && <span className="chip">盘中买入</span>}
-                      {r.trade.monitorClosed && <span className="chip">盘中平仓</span>}
-                      {shouldShowIntradayUnfilled(r.trade) && (
-                        <span className="chip warn">盘中未成交·待复核</span>
-                      )}
-                      {r.trade.entrySource === 'daily_k' && <span className="chip muted">日K兜底补录</span>}
-                      {r.trade.excludedFromStats && <span className="chip warn">已排除分母</span>}
-                      {r.trade.anomalies.includes('t_plus_1_violation') && (
-                        <span className="chip warn">T+1 违规</span>
-                      )}
-                      {r.trade.anomalies.includes('missing_plan_anomaly') && (
-                        <span className="chip warn">计划残缺</span>
-                      )}
-                      {r.trade.sellReason === 'ambiguous_intraday' && (
-                        <span className="chip muted">歧义</span>
-                      )}
-                      {r.trade.ruleVersion === 'v1-legacy' && (
-                        <span className="chip muted">历史规则</span>
-                      )}
-                    </td>
+                    {visibleCols.anomalies && <td className="wr-anom">{anomalies || '—'}</td>}
+                    {visibleCols.tags && (
+                      <td className="wr-tags">
+                        {r.trade.monitorBought && <span className="chip">盘中买入</span>}
+                        {r.trade.monitorClosed && <span className="chip">盘中平仓</span>}
+                        {shouldShowIntradayUnfilled(r.trade) && (
+                          <span className="chip warn">盘中未成交·待复核</span>
+                        )}
+                        {r.trade.entrySource === 'daily_k' && <span className="chip muted">日K兜底补录</span>}
+                        {r.trade.excludedFromStats && <span className="chip warn">已排除分母</span>}
+                        {r.trade.anomalies.includes('t_plus_1_violation') && (
+                          <span className="chip warn">T+1 违规</span>
+                        )}
+                        {r.trade.anomalies.includes('missing_plan_anomaly') && (
+                          <span className="chip warn">计划残缺</span>
+                        )}
+                        {r.trade.sellReason === 'ambiguous_intraday' && (
+                          <span className="chip muted">歧义</span>
+                        )}
+                        {r.trade.ruleVersion === 'v1-legacy' && (
+                          <span className="chip muted">历史规则</span>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 );
               })}
