@@ -23,8 +23,11 @@ import { toFullCode } from '../lib/full-code';
 import { usePolling } from '../hooks/usePolling';
 import { marketApi } from '../services/market';
 import type { QuoteResponse } from '../domain/types';
+import {
+  sortTradeRecords, nextTradeSort, tradeSortArrow, DEFAULT_TRADE_SORT,
+  type TradeSortKey, type TradeSortState,
+} from '../lib/trade-table-sort';
 
-type SortKey = 'date' | 'strategyName' | 'returnPct';
 /** 'recorded' 为展示层分类（已记录/待买入），不是数据层 TradeStatus */
 type StatusFilter = 'all' | TradeViewCategory;
 
@@ -100,8 +103,13 @@ function deferredNote(r: WinRateRecord): string {
 /** 交易明细表：支持按战法/时间/收益率排序，按状态筛选；异常标注仅经 ANOMALY_LABELS 取中文 */
 export function WinRateTradeTable({ records, onSelect }: Props) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
-  const [sortKey, setSortKey] = useState<SortKey>('date');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  // 【2026-12-14】全表头排序状态：三态（降→升→默认日期降序），纯函数 nextTradeSort 管理
+  const [sortState, setSortState] = useState<TradeSortState>(DEFAULT_TRADE_SORT);
+  const toggleSort = (k: TradeSortKey) => setSortState((prev) => nextTradeSort(prev, k));
+  const sortMark = (k: TradeSortKey) => {
+    const arrow = tradeSortArrow(sortState, k);
+    return arrow ? ' ' + arrow : '';
+  };
   // 分页：默认每页 100 条；pageSize=0 表示「全部」。Tab 或每页条数变化时回到第 1 页。
   const [pageSize, setPageSize] = useState<50 | 100 | 0>(100);
   const [page, setPage] = useState(1);
@@ -110,8 +118,9 @@ export function WinRateTradeTable({ records, onSelect }: Props) {
   const [filterStrategy, setFilterStrategy] = useState('');
   const [filterDate, setFilterDate] = useState('');
   useEffect(() => {
+    // 【2026-12-14】排序变化也回第 1 页：保证第 1 页显示全局排序后的前 100 名
     setPage(1);
-  }, [statusFilter, pageSize, searchKeyword, filterStrategy, filterDate]);
+  }, [statusFilter, pageSize, searchKeyword, filterStrategy, filterDate, sortState]);
 
   // 【持仓浮盈】一次性提取所有 open + 有买入价的 fullCode，用 usePolling 30s 批量拉现价。
   // 失败保留上次数据（usePolling 自带），拿不到就回退 '—'，绝不在渲染循环里单只请求。
@@ -173,39 +182,14 @@ export function WinRateTradeTable({ records, onSelect }: Props) {
     r = r.filter(
       (x) => !(placeholderKind(x) === 'snapshot_missing' && realDates.has(x.date)),
     );
-    const arr = [...r];
-    arr.sort((a, b) => {
-      let av: number | string;
-      let bv: number | string;
-      if (sortKey === 'returnPct') {
-        av = a.trade.returnPct ?? -Infinity;
-        bv = b.trade.returnPct ?? -Infinity;
-      } else if (sortKey === 'strategyName') {
-        av = a.strategyName;
-        bv = b.strategyName;
-      } else {
-        // 排序严格按第一列实际显示值（actionDate），保证「看到的日期」与排序依据一致
-        av = actionDate(a);
-        bv = actionDate(b);
-      }
-      const cmp = av < bv ? -1 : av > bv ? 1 : 0;
-      return sortDir === 'asc' ? cmp : -cmp;
-    });
-    return arr;
-  }, [records, statusFilter, sortKey, sortDir, searchKeyword, filterStrategy, filterDate]);
+    // 【2026-12-14】全表头排序：作用于过滤后、分页切片前的完整数据集；
+    // 空值恒沉底、确定性 tie-break 均由纯函数保证（见 trade-table-sort.ts）。
+    return sortTradeRecords(r, sortState.key, sortState.order);
+  }, [records, statusFilter, sortState, searchKeyword, filterStrategy, filterDate]);
 
-  // rows 已按日期倒序（默认 sortKey='date' / sortDir='desc'）排列，切片保证最新记录在第 1 页。
+  // rows 已是全局排序后的完整集（默认日期降序，最新在第 1 页），此处只做分页切片。
   const pageSlice = useMemo(() => paginate(rows, page, pageSize), [rows, page, pageSize]);
   const pageRows = pageSlice.rows;
-
-  const toggleSort = (k: SortKey) => {
-    if (sortKey === k) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
-    else {
-      setSortKey(k);
-      setSortDir('desc');
-    }
-  };
-  const sortMark = (k: SortKey) => (sortKey === k ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '');
 
   return (
     <div className="panel">
@@ -269,24 +253,40 @@ export function WinRateTradeTable({ records, onSelect }: Props) {
           <table className="table">
             <thead>
               <tr>
+                {/* 【2026-12-14】全表头排序：10 列可点击（升序/降序/默认日期降序三态），空值恒沉底；
+                    「信号/判定日」「执行规则」「异常标注」「标记」为说明性列，不参与排序 */}
                 <th className="wr-th-sort" onClick={() => toggleSort('date')}>
                   日期{sortMark('date')}
                 </th>
                 <th className="wr-th-sort" onClick={() => toggleSort('strategyName')}>
                   战法{sortMark('strategyName')}
                 </th>
-                <th>股票</th>
+                <th className="wr-th-sort" onClick={() => toggleSort('stockCode')}>
+                  股票{sortMark('stockCode')}
+                </th>
                 <th>信号 / 判定日</th>
-                <th className="num">买入价</th>
-                <th className="num">卖出价</th>
-                <th className="num">触发价</th>
-                <th className="num">持有天数</th>
+                <th className="num wr-th-sort" onClick={() => toggleSort('buyPrice')}>
+                  买入价{sortMark('buyPrice')}
+                </th>
+                <th className="num wr-th-sort" onClick={() => toggleSort('sellPrice')}>
+                  卖出价{sortMark('sellPrice')}
+                </th>
+                <th className="num wr-th-sort" onClick={() => toggleSort('triggerPrice')}>
+                  触发价{sortMark('triggerPrice')}
+                </th>
+                <th className="num wr-th-sort" onClick={() => toggleSort('holdDays')}>
+                  持有天数{sortMark('holdDays')}
+                </th>
                 <th className="num wr-th-sort" onClick={() => toggleSort('returnPct')}>
                   收益率{sortMark('returnPct')}
                 </th>
-                <th>卖出原因</th>
+                <th className="wr-th-sort" onClick={() => toggleSort('sellReason')}>
+                  卖出原因{sortMark('sellReason')}
+                </th>
                 <th>执行规则</th>
-                <th>状态</th>
+                <th className="wr-th-sort" onClick={() => toggleSort('status')}>
+                  状态{sortMark('status')}
+                </th>
                 <th>异常标注</th>
                 <th>标记</th>
               </tr>

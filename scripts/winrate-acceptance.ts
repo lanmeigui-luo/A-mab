@@ -126,6 +126,10 @@ import {
   normalizeTimeKey, findLatestTradeMarkers,
 } from '../src/lib/trade-markers';
 import {
+  sortTradeRecords, nextTradeSort, tradeSortArrow, tradeSortValue, DEFAULT_TRADE_SORT,
+  type TradeSortRow,
+} from '../src/lib/trade-table-sort';
+import {
   reconcilePlaceholderConflicts, countPlaceholderConflicts, isNoSignalPlaceholder,
 } from '../src/lib/placeholder-reconcile';
 import {
@@ -2759,8 +2763,8 @@ function runToolbarFilterAssertion() {
     const table = fs.readFileSync('src/components/WinRateTradeTable.tsx', 'utf8');
     check(table.includes('searchKeyword') && table.includes('filterStrategy') && table.includes('filterDate'),
           '三个条件均已接入表格状态');
-    check(table.includes('[statusFilter, pageSize, searchKeyword, filterStrategy, filterDate]'),
-          '筛选变化时分页重置到第 1 页');
+    check(table.includes('[statusFilter, pageSize, searchKeyword, filterStrategy, filterDate, sortState]'),
+          '筛选/排序变化时分页重置到第 1 页');
   }
 }
 
@@ -3488,6 +3492,116 @@ async function runSourceHealthAssertion() {
     check(/if \(shouldUpdatePriceBaseline\(prev, verdict\)\) \{\s*lastPriceBySource\.set/.test(idx),
       '基准刷新被纯函数结果守卫（熔断分支不执行 set）');
     check(idx.includes('shouldUpdatePriceBaseline, statusLabel'), 'index.mjs 正确导入 C12 纯函数');
+  }
+}
+
+// ───────── 交易明细全表头排序（2026-12-14） ─────────
+function runTradeTableSortAssertion() {
+  /** 构造排序行；省略字段默认 null（模拟未成交/持仓中空值） */
+  const mk = (
+    id: string, date: string, code: string,
+    o: Partial<TradeSortRow> & Partial<TradeSortRow['trade']> = {},
+  ): TradeSortRow => ({
+    id, date, code, strategyName: o.strategyName ?? '首板打板',
+    target1: o.target1 ?? null, target2: o.target2 ?? null, stop: o.stop ?? null,
+    trade: {
+      status: o.trade?.status ?? 'closed',
+      buyDate: o.trade?.buyDate ?? null, sellDate: o.trade?.sellDate ?? null,
+      buyPrice: o.trade?.buyPrice ?? null, sellPrice: o.trade?.sellPrice ?? null,
+      holdDays: o.trade?.holdDays ?? null, returnPct: o.trade?.returnPct ?? null,
+      sellReason: o.trade?.sellReason ?? null,
+    },
+  });
+  const rows: TradeSortRow[] = [
+    mk('a', '2026-12-01', '600001', { strategyName: '龙头战法', target1: 12, trade: { status: 'closed', sellDate: '2026-12-01', buyPrice: 10, sellPrice: 12, holdDays: 3, returnPct: 20, sellReason: 'target1' } }),
+    mk('b', '2026-12-03', '600003', { strategyName: '均线多头', target1: 11, trade: { status: 'closed', sellDate: '2026-12-03', buyPrice: 9, sellPrice: 8, holdDays: 1, returnPct: -11.11, sellReason: 'stop_loss' } }),
+    mk('c', '2026-12-02', '600002', { strategyName: '首板打板', trade: { status: 'open', buyDate: '2026-12-02', buyPrice: 8.5 } }),
+    mk('d', '2026-11-30', '600004', { strategyName: '趋势突破', trade: { status: 'invalid' } }),
+  ];
+
+  section('交易明细排序 T1：默认日期降序（actionDate 口径）');
+  {
+    const out = sortTradeRecords(rows, 'date', 'default');
+    check(out.map((r) => r.id).join(',') === 'b,c,a,d',
+      `默认按 actionDate 降序（实际 ${out.map((r) => r.id).join(',')}）`);
+    // actionDate：closed 取 sellDate，open+buyDate 取 buyDate，invalid 取记录日
+    check(tradeSortValue(mk('x', '2026-12-01', '600009', { trade: { status: 'closed', sellDate: '2026-12-05' } }), 'date') === '2026-12-05',
+      'closed 按卖出日（看到什么日就按什么日排）');
+    check(tradeSortValue(mk('y', '2026-12-01', '600008', { trade: { status: 'open', buyDate: '2026-12-04' } }), 'date') === '2026-12-04',
+      'open 已买入按买入日');
+  }
+
+  section('交易明细排序 T2：三态切换（降→升→默认）');
+  {
+    const s1 = nextTradeSort(DEFAULT_TRADE_SORT, 'buyPrice');
+    check(s1.key === 'buyPrice' && s1.order === 'desc', '首次点击买入价 → 降序');
+    const s2 = nextTradeSort(s1, 'buyPrice');
+    check(s2.key === 'buyPrice' && s2.order === 'asc', '再点 → 升序');
+    const s3 = nextTradeSort(s2, 'buyPrice');
+    check(s3.key === 'date' && s3.order === 'default', '第三次 → 回到默认（日期降序）');
+    const other = nextTradeSort(s2, 'returnPct');
+    check(other.key === 'returnPct' && other.order === 'desc', '点另一列 → 新列降序（非继承方向）');
+    check(tradeSortArrow(DEFAULT_TRADE_SORT, 'date') === '↓' && tradeSortArrow(DEFAULT_TRADE_SORT, 'buyPrice') === '',
+      '默认态只有默认列显示 ↓');
+    check(tradeSortArrow({ key: 'buyPrice', order: 'asc' }, 'buyPrice') === '↑', '升序 ↑ / 降序 ↓');
+  }
+
+  section('交易明细排序 T3：数值列排序 + 空值恒沉底（升降序都不把 — 排最前）');
+  {
+    const desc = sortTradeRecords(rows, 'returnPct', 'desc');
+    check(desc[0].id === 'a' && desc[desc.length - 1].id === 'd',
+      '收益率降序：20% > -11.11%，空值(c/d)沉底（tie-break 按 id，d 在最后）');
+    const asc = sortTradeRecords(rows, 'returnPct', 'asc');
+    check(asc[0].id === 'b' && asc[asc.length - 1].id === 'd',
+      '收益率升序：-11.11% 在前，空值仍在最后（不因翻转冒头）');
+    const bpDesc = sortTradeRecords(rows, 'buyPrice', 'desc');
+    check(bpDesc[0].id === 'a' && bpDesc[bpDesc.length - 1].id === 'd',
+      '买入价降序 10 > 9 > 8.5，空价(d)沉底');
+    const bpAsc = sortTradeRecords(rows, 'buyPrice', 'asc');
+    check(bpAsc[0].id === 'c' && bpAsc[bpAsc.length - 1].id === 'd',
+      '买入价升序 8.5 < 9 < 10，空价(d)仍沉底');
+    // 卖出价 / 持有天数 / 触发价
+    check(sortTradeRecords(rows, 'sellPrice', 'desc')[0].id === 'a', '卖出价降序');
+    check(sortTradeRecords(rows, 'holdDays', 'asc')[0].id === 'b', '持有天数升序');
+    const tpDesc = sortTradeRecords(rows, 'triggerPrice', 'desc');
+    check(tpDesc[0].id === 'a' && tpDesc[tpDesc.length - 1].id === 'd',
+      '触发价降序：target1(12)>stop(11)，无触发原因(d)沉底');
+    check(tradeSortValue(mk('z', '2026-12-01', '600010', { trade: { status: 'closed', sellReason: 'target2' }, target2: 15 }), 'triggerPrice') === 15,
+      'target2 原因取 target2 作为触发价');
+  }
+
+  section('交易明细排序 T4：文本列（战法/股票/卖出原因/状态）字典序');
+  {
+    const st = sortTradeRecords(rows, 'strategyName', 'asc');
+    check(st[0].strategyName === '均线多头' && st[st.length - 1].strategyName === '龙头战法',
+      '战法升序按字典序（均线多头 < 趋势突破 < 首板打板 < 龙头战法）');
+    const code = sortTradeRecords(rows, 'stockCode', 'desc');
+    check(code[0].code === '600004', '股票按代码降序');
+    const reason = sortTradeRecords(rows, 'sellReason', 'asc');
+    check(reason[0].id === 'b' && reason[reason.length - 1].id === 'd',
+      '卖出原因升序：stop_loss < target1，空原因沉底');
+    const status = sortTradeRecords(rows, 'status', 'asc');
+    check(status.length === 4, '状态列可排且有 4 条');
+    check(tradeSortValue(mk('q', '2026-12-01', '600007', { trade: { status: 'open' } }), 'status') === 'recorded',
+      'open 且无买入价 → 待买入口径（与视图分类一致）');
+  }
+
+  section('交易明细排序 T5：确定性 + 不改原数组 + 分页前全量接线');
+  {
+    const a = sortTradeRecords(rows, 'returnPct', 'desc').map((r) => r.id).join(',');
+    const b = sortTradeRecords([...rows].reverse(), 'returnPct', 'desc').map((r) => r.id).join(',');
+    check(a === b, `倒序输入结果一致（${a} / ${b}）`);
+    const orig = rows.map((r) => r.id).join(',');
+    sortTradeRecords(rows, 'buyPrice', 'asc');
+    check(rows.map((r) => r.id).join(',') === orig, '不修改原数组');
+    const comp = fs.readFileSync('src/components/WinRateTradeTable.tsx', 'utf8');
+    check(comp.includes('sortTradeRecords(r, sortState.key, sortState.order)'), '排序作用于过滤后的完整 r（切片前）');
+    check(comp.includes('paginate(rows, page, pageSize)'), '分页切片在排序之后');
+    check(comp.includes('filterDate, sortState]'), '排序状态变化重置分页回第 1 页');
+    check((comp.match(/toggleSort\('/g) ?? []).length === 10, '10 个表头绑定点击排序');
+    check((comp.match(/className="num wr-th-sort"/g) ?? []).length === 5 &&
+      (comp.match(/className="wr-th-sort"/g) ?? []).length === 5,
+      '可排列表头 class 接线完整（5 数字列 + 5 文本列 = 10 列）');
   }
 }
 
@@ -5326,6 +5440,7 @@ async function main() {
   await runTdxAdaptAssertion();
   await runSourceHealthAssertion();
   runConcurrencyGuardAssertion();
+  runTradeTableSortAssertion();
   runThreeRealismFixesAssertion();
   runCapabilityMatrixAssertion();
   runWatchAddedPriceAssertion();
