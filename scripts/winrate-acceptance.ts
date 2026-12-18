@@ -41,6 +41,7 @@ import {
 } from '../src/domain/winrate';
 import { toFullCode, inferMarket } from '../src/lib/full-code';
 import * as fs from 'fs';
+import { execFileSync } from 'child_process';
 import { dedupeRecords, recordBusinessKey } from '../src/lib/record-dedupe';
 import { extractWinRateRecords, mergeWinRateRecordsAppendOnly } from '../src/lib/winrate-import';
 import { intradayCleanupFields } from '../src/lib/intraday-cleanup';
@@ -3858,6 +3859,110 @@ function runLimitDownAssertion() {
   }
 }
 
+// ───────── 板块行情多级容灾（2026-12-18） ─────────
+function runBoardResilienceAssertion() {
+  section('板块容灾 B1：sidecar 静态结构（失败不缓存 + 重试 + 东财降级 + last-good 回退）');
+  {
+    const py = fs.readFileSync('sidecar/server.py', 'utf8');
+    check(py.includes('_last_good = {}'), '独立 last-good 缓存存在');
+    check(/if data and data\.get\("ok"\):\s*\n\s*with _cache_lock:\s*\n\s*_cache\[key\]/.test(py),
+      'cached() 只缓存成功结果（失败不写 TTL 缓存，防故障放大）');
+    check(py.includes('def last_good(key):') && py.includes('def remember_good(key, data, payload):'),
+      'last-good 读写函数存在');
+    const fn = py.slice(py.indexOf('def board_list('), py.indexOf('def kline_min('));
+    check(/for attempt in range\(2\)/.test(fn), '新浪主源有限重试 2 次');
+    check(fn.includes('time.sleep(0.4)'), '重试带间隔（避免立刻重试被限流）');
+    check(py.includes('stock_board_industry_name_em'), '东财行业板块降级接口接入');
+    check(fn.includes('last_good("board:list:" + btype)'), '全失败回退最近成功缓存');
+    check(fn.includes('"is_stale": True'), '回退时标 is_stale（数据有延迟）');
+    check(fn.includes('"degradedReason"'), '留降级原因供复盘');
+    check(py.includes('payload.setdefault("source", "akshare")'), 'ok() 尊重显式 source（sina/eastmoney/last-good）');
+  }
+
+  section('板块容灾 B2：行为测试（新浪失败→东财降级；双失败→缓存回退；成功→清 stale）');
+  {
+    // 用 sidecar 真函数 + mock AkShare，跑三场景；不启 HTTP server（import 有 __main__ 保护）
+    const pyScript = `
+import sys, importlib.util
+from unittest import mock
+spec = importlib.util.spec_from_file_location("sidecar_server", "sidecar/server.py")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+m._last_good.clear()
+m._cache.clear()
+class DF:
+    def __init__(self, rows): self._rows = rows
+    def copy(self): return DF(self._rows)
+    @property
+    def columns(self): return list(self._rows[0].keys()) if self._rows else []
+    def __getitem__(self, c):
+        class S:
+            dtype = "object"
+        return S()
+    def to_json(self, orient=None, force_ascii=False):
+        import json as _j
+        return _j.dumps(self._rows, ensure_ascii=force_ascii)
+def sina_rows():
+    return [{"label":"hy01","板块":"农业","公司家数":15,"涨跌幅":0.7,"平均价格":7.5,"涨跌额":0.05,"总成交量":100,"总成交额":1000,"股票代码":"sz300189","股票名称":"神农","个股-涨跌幅":4.6,"个股-当前价":5.3}]
+def em_rows():
+    return [{"板块代码":"BK01","板块名称":"农业","涨跌幅":0.6,"上涨家数":10,"总成交量":90,"总成交额":900,"领涨股票":"神农"}]
+# 场景1：新浪 JSONDecodeError → 东财降级成功
+m._last_good.clear()
+with mock.patch.object(m.ak, "stock_sector_spot", side_effect=ValueError("Expecting value: line 1 column 1 (char 0)")), \\
+     mock.patch.object(m.ak, "stock_board_industry_name_em", return_value=DF(em_rows())):
+    r1 = m.board_list("industry")
+assert r1.get("ok") and r1.get("source") == "eastmoney", "场景1失败: " + str(r1)
+assert not r1.get("is_stale"), "场景1不应标 stale"
+# 场景2：两者都失败，但已有 last-good（场景1写入）→ 回退缓存标 stale
+last = m.last_good("board:list:industry")
+assert last and last.get("data"), "last-good 未写入"
+with mock.patch.object(m.ak, "stock_sector_spot", side_effect=ValueError("Expecting value")), \\
+     mock.patch.object(m.ak, "stock_board_industry_name_em", side_effect=RuntimeError("push2 rate limit")):
+    r2 = m.board_list("industry")
+assert r2.get("ok") and r2.get("is_stale") and r2.get("source") == "last-good", "场景2失败: " + str(r2)
+assert len(r2.get("rows", [])) > 0, "场景2回退不应空白"
+# 场景3：新浪成功 → 正常返回 sina，且清掉 stale 标记
+with mock.patch.object(m.ak, "stock_sector_spot", return_value=DF(sina_rows())), \\
+     mock.patch.object(m.ak, "stock_board_industry_name_em", side_effect=RuntimeError("unused")):
+    r3 = m.board_list("industry")
+assert r3.get("ok") and r3.get("source") == "sina" and not r3.get("is_stale"), "场景3失败: " + str(r3)
+# 场景4：cached() 纯失败（无 last-good 可退）不写 TTL 缓存（防连续 30s 报错）
+m._cache.clear(); m._last_good.clear()
+with mock.patch.object(m.ak, "stock_sector_spot", side_effect=ValueError("Expecting value")), \\
+     mock.patch.object(m.ak, "stock_board_industry_name_em", side_effect=RuntimeError("rate limit")):
+    bad = m.cached("board:list:industry", 30, lambda: m.board_list("industry"))
+assert bad.get("ok") is False, "纯失败应返回 ok:false"
+assert "board:list:industry" not in m._cache, "失败结果不应进 TTL 缓存"
+print("BOARD_RESILIENCE_OK")
+`;
+    const PY = 'C:/Users/tony/.workbuddy/binaries/python/envs/default/Scripts/python.exe';
+    try {
+      const out = execFileSync(PY, ['-c', pyScript], {
+        encoding: 'utf8', cwd: process.cwd(), maxBuffer: 4 * 1024 * 1024, timeout: 60000,
+      });
+      check(out.includes('BOARD_RESILIENCE_OK'), '四场景行为测试通过（东财降级/缓存回退/正常恢复/失败不缓存）');
+    } catch (e: any) {
+      const msg = (e?.stdout || '') + (e?.stderr || '') + String(e?.message || '');
+      check(false, '四场景行为测试失败：' + msg.slice(0, 300));
+    }
+  }
+
+  section('板块容灾 B3：前端类型 / App 传参 / stale 提示接线');
+  {
+    const ty = fs.readFileSync('src/domain/board.ts', 'utf8');
+    check(ty.includes('is_stale?: boolean') && ty.includes('staleAgeMs?: number | null'),
+      'BoardListResponse 补 stale 字段');
+    check(ty.includes('degradedReason?: string'), '补降级原因字段');
+    const app = fs.readFileSync('src/App.tsx', 'utf8');
+    check(app.includes("boards.data?.source === 'eastmoney'"), 'App 动态显示实际来源（东财降级）');
+    check(app.includes("boards.data?.source === 'last-good'"), 'App 显示缓存快照来源');
+    check(app.includes('isStale={boards.data?.is_stale === true}'), 'App 传 stale 标记给卡片');
+    const comp = fs.readFileSync('src/components/BoardPage.tsx', 'utf8');
+    check(comp.includes('isStale &&') && comp.includes('数据有延迟'), '卡片显眼显示数据有延迟');
+    check(comp.includes('src-tag ${isStale ? \'warn\' : \'ok\'}'), '来源标签 stale 时变 warn 色');
+  }
+}
+
 // ───────── 2026-12-13 C5/C8 并发与熔断消费 ─────────
 function runConcurrencyGuardAssertion() {
   section('并发 C5：sweep 互斥锁（静态接线 + 锁语义模拟）');
@@ -5696,6 +5801,7 @@ async function main() {
   runTradeTableSortAssertion();
   runVisibleColumnsAssertion();
   runLimitDownAssertion();
+  runBoardResilienceAssertion();
   runThreeRealismFixesAssertion();
   runCapabilityMatrixAssertion();
   runWatchAddedPriceAssertion();

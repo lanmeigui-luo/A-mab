@@ -23,10 +23,16 @@ export interface BoardListResponse {
   rows: BoardRow[];
   count: number;
   type?: BoardType;
+  /** 实际取数源：sina / eastmoney / last-good（未指定时 akshare） */
   source?: string;
   elapsedMs?: number;
   fetchedAt?: string;
   cached?: boolean;
+  /** 主源重试+东财降级均失败，回退最近成功缓存：数据有延迟，不是实时值 */
+  is_stale?: boolean;
+  staleAgeMs?: number | null;
+  /** 降级原因（主源报错摘要），供复盘 */
+  degradedReason?: string;
 }
 
 export interface BoardStock {

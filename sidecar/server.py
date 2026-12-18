@@ -87,6 +87,10 @@ PORT = int(os.environ.get("PORT", "8788"))
 # ---------- 缓存 ----------
 _cache = {}
 _cache_lock = threading.Lock()
+# 【2026-12-18】最近一次成功快照（独立 _last_good）：主源全部失败时回退，避免页面空白。
+# 与 _cache 分离的原因：_cache 现在只缓存成功结果（失败不缓存，防故障连续放大 30s），
+# 而 last-good 需要跨失败周期长期保留，直到下一次真正成功才覆盖。
+_last_good = {}
 
 
 def cached(key, ttl, producer):
@@ -96,9 +100,26 @@ def cached(key, ttl, producer):
         if hit and now - hit["at"] < ttl:
             return {**hit["data"], "cached": True, "cacheAgeMs": int((now - hit["at"]) * 1000)}
     data = producer()
-    with _cache_lock:
-        _cache[key] = {"at": now, "data": data}
+    # 【2026-12-18】失败结果不写 TTL 缓存：旧实现 ok:false 也缓存 30s，
+    # 上游恢复后仍持续报错直到缓存过期，是「JSONDecodeError 反复出现」的放大器。
+    if data and data.get("ok"):
+        with _cache_lock:
+            _cache[key] = {"at": now, "data": data}
     return {**data, "cached": False}
+
+
+def last_good(key):
+    """取最近一次成功快照（供主源全部失败时回退），返回 None 表示从未成功过"""
+    with _cache_lock:
+        hit = _last_good.get(key)
+    return hit
+
+
+def remember_good(key, data, payload):
+    """业务层在成功取到数据时调用：把清洗后的 payload 存为 last-good（不含 ok/envelope）"""
+    if data and data.get("ok"):
+        with _cache_lock:
+            _last_good[key] = {"at": time.time(), "data": payload}
 
 
 def ok(payload, t0):
@@ -106,8 +127,10 @@ def ok(payload, t0):
         "ok": True,
         "elapsedMs": int((time.time() - t0) * 1000),
         "fetchedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "source": "akshare",
     })
+    # 【2026-12-18】显式 source 不被覆盖（板块容灾要标 sina/eastmoney/last-good）；
+    # 其余调用方未传 source → 默认 akshare，零回归。
+    payload.setdefault("source", "akshare")
     return payload
 
 
@@ -135,38 +158,109 @@ def df_records(df):
 SECTOR_INDICATOR = {"industry": "行业", "concept": "概念", "area": "地域"}
 
 
+def _board_rows_from_sina(indicator):
+    """新浪板块原始行 → 统一 BoardRow（与前端 BoardRow 字段一一对应）"""
+    rows = df_records(ak.stock_sector_spot(indicator=indicator))
+    out = []
+    for r in rows:
+        out.append({
+            "label": r.get("label"),
+            "name": r.get("板块"),
+            "count": r.get("公司家数"),
+            "avgPrice": r.get("平均价格"),
+            "change": r.get("涨跌额"),
+            "changePct": r.get("涨跌幅"),
+            "volume": r.get("总成交量"),
+            "amount": r.get("总成交额"),
+            "leadCode": r.get("股票代码"),
+            "leadName": r.get("股票名称"),
+            "leadChangePct": r.get("个股-涨跌幅"),
+            "leadPrice": r.get("个股-当前价"),
+        })
+    return out
+
+
+def _board_rows_from_em():
+    """
+    东财行业板块降级（stock_board_industry_name_em）。东财实际 push2 可能被限流，
+    这里只做字段映射与容错，失败由调用方捕获继续降级到 last-good。
+    仅 industry 有对应接口；概念/地域东财无同名接口，返回 None 跳过。
+    字段缺失一律 None，绝不编造（与新浪口径一致）。
+    """
+    df = ak.stock_board_industry_name_em()
+    rows = df_records(df)
+    out = []
+    for r in rows:
+        out.append({
+            "label": r.get("板块代码") or r.get("板块名称"),
+            "name": r.get("板块名称"),
+            "count": r.get("上涨家数") if r.get("上涨家数") is not None else None,
+            "avgPrice": None,
+            "change": None,
+            "changePct": r.get("涨跌幅"),
+            "volume": r.get("总成交量"),
+            "amount": r.get("总成交额"),
+            "leadCode": r.get("领涨股票"),
+            "leadName": r.get("领涨股票"),
+            "leadChangePct": None,
+            "leadPrice": None,
+        })
+    return out
+
+
 def board_list(btype="industry"):
     """
-    板块列表（新浪）。
+    板块列表（新浪主源 → 东财行业降级 → 最近成功缓存回退）。
     选择新浪而非同花顺的理由：
       1. 行业/概念/地域三类接口一致，返回的 label 可直接用于下钻成分股
       2. 响应快（150-260ms）
       3. 同花顺概念板块行情接口实测返回两个月前的数据，不可用于实时排序
+    【2026-12-18 多级容灾】新浪重试 2 次（间隔 0.4s）→ 东财 industry 降级 →
+    last-good 回退并标 is_stale（数据有延迟，不空白）。
     """
     t0 = time.time()
     indicator = SECTOR_INDICATOR.get(btype, "行业")
-    try:
-        df = ak.stock_sector_spot(indicator=indicator)
-        rows = df_records(df)
-        out = []
-        for r in rows:
-            out.append({
-                "label": r.get("label"),
-                "name": r.get("板块"),
-                "count": r.get("公司家数"),
-                "avgPrice": r.get("平均价格"),
-                "change": r.get("涨跌额"),
-                "changePct": r.get("涨跌幅"),
-                "volume": r.get("总成交量"),
-                "amount": r.get("总成交额"),
-                "leadCode": r.get("股票代码"),
-                "leadName": r.get("股票名称"),
-                "leadChangePct": r.get("个股-涨跌幅"),
-                "leadPrice": r.get("个股-当前价"),
-            })
-        return ok({"rows": out, "count": len(out), "type": btype, "indicator": indicator}, t0)
-    except Exception as e:
-        return fail(f"板块列表失败：{type(e).__name__}: {str(e)[:180]}", t0)
+    errors = []
+    out = None
+    used_source = "sina"
+    # ① 新浪主源：有限重试 2 次（带间隔），应对瞬时 JSONDecodeError
+    for attempt in range(2):
+        try:
+            out = _board_rows_from_sina(indicator)
+            if out:
+                break
+            out = None
+            errors.append(f"新浪第{attempt+1}次返回空数据")
+        except Exception as e:
+            errors.append(f"新浪第{attempt+1}次：{type(e).__name__}: {str(e)[:100]}")
+        if attempt == 0:
+            time.sleep(0.4)  # 短暂间隔，避免立刻重试被限流
+    # ② 东财降级（仅行业；概念/地域无对应接口，跳过）
+    if not out and btype == "industry":
+        try:
+            out = _board_rows_from_em()
+            if out:
+                used_source = "eastmoney"
+            else:
+                out = None
+        except Exception as e:
+            errors.append(f"东财降级：{type(e).__name__}: {str(e)[:100]}")
+    # ③ 最近成功缓存回退（不空白，标数据有延迟）
+    if not out:
+        good = last_good("board:list:" + btype)
+        saved_rows = good.get("data", {}).get("rows") if good and isinstance(good.get("data"), dict) else None
+        if saved_rows:
+            return ok({
+                "rows": saved_rows, "count": len(saved_rows),
+                "type": btype, "indicator": indicator,
+                "is_stale": True, "staleAgeMs": int((time.time() - good["at"]) * 1000),
+                "source": "last-good", "degradedReason": "；".join(errors)[:300],
+            }, t0)
+        return fail("板块列表失败：" + "；".join(errors)[:180], t0)
+    payload = {"rows": out, "count": len(out), "type": btype, "indicator": indicator,
+               "source": used_source}
+    remember_good("board:list:" + btype, {"ok": True}, payload)
+    return ok(payload, t0)
 
 
 def kline_min(code, period="5", adjust="qfq", limit=320):

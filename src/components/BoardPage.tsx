@@ -23,6 +23,9 @@ interface Props {
   onType: (t: BoardType) => void;
   elapsedMs?: number;
   source?: string;
+  /** 主源全部失败，回退最近成功缓存：数据有延迟，显眼提示 */
+  isStale?: boolean;
+  staleAgeMs?: number | null;
 }
 
 type SortKey = 'changePct' | 'amount' | 'leadChangePct';
@@ -261,6 +264,8 @@ export function BoardPage({
   onType,
   elapsedMs,
   source,
+  isStale,
+  staleAgeMs,
   onOpenKline,
 }: Props & { onOpenKline: (fullCode: string, name: string) => void }) {
   const [keyword, setKeyword] = useState('');
@@ -383,9 +388,16 @@ export function BoardPage({
             </button>
           ))}
         </div>
-        {source && <span className="src-tag ok">{source}</span>}
+        {source && <span className={`src-tag ${isStale ? 'warn' : 'ok'}`}>{source}</span>}
       </div>
 
+      {isStale && (
+        <div className="alert warn">
+          数据有延迟（最近一次成功缓存{staleAgeMs != null
+            ? ` · ${Math.round(staleAgeMs / 60000)} 分钟前`
+            : ''}），正在恢复中；以下为缓存数据，非实时行情。
+        </div>
+      )}
       {error && <div className="alert error">板块列表获取失败：{error}</div>}
       {loading && !list && <div className="empty">加载中…</div>}
       {!loading && rows.length === 0 && <div className="empty">未找到匹配板块</div>}

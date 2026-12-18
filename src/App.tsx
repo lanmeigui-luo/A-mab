@@ -314,7 +314,12 @@ export default function App() {
             type={boardType}
             onType={setBoardType}
             elapsedMs={boards.data?.elapsedMs}
-            source="AkShare（新浪板块）"
+            source={boards.data?.source === 'eastmoney' ? 'AkShare（东财行业板块·降级）'
+              : boards.data?.source === 'last-good' ? 'AkShare（缓存快照）'
+              : boards.data?.source === 'sina' ? 'AkShare（新浪板块）'
+              : boards.data?.source ?? undefined}
+            isStale={boards.data?.is_stale === true}
+            staleAgeMs={boards.data?.staleAgeMs}
             onOpenKline={(fullCode: string, name: string, nextNav?: NavContext | null) => openDetail(fullCode, name, nextNav)}
           />
         ) : tab === 'winrate' ? (
