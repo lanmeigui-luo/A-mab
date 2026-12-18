@@ -32,6 +32,9 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { marketApi } from '../services/market';
+import {
+  shouldAutoBackfill, msUntilSnapshotWindow, BACKFILL_INTERVAL_MS, LIGHT_BACKFILL_DAYS,
+} from '../lib/backfill-timing';
 import type { ScreenHit, StrategyHit } from '../domain/strategy';
 import type { KlineRow } from '../domain/types';
 import type { BuyTiming } from '../domain/winrate';
@@ -844,7 +847,7 @@ async function backfillByStrategy(
    * 与 recordStrategy 同等去重：按 (date, strategyId, code) 跳过已存在记录。
    * 任何网络/解析异常都静默吞掉，绝不阻断应用打开或原结算流程。
    */
-  const backfillCloseSnapshots = useCallback(async (): Promise<{
+  const backfillCloseSnapshots = useCallback(async (recentDays?: number): Promise<{
     dates: string[]; added: number; snapshotBackfillTriggered: boolean;
   }> => {
     const out = { dates: [] as string[], added: 0, snapshotBackfillTriggered: false };
@@ -911,7 +914,8 @@ async function backfillByStrategy(
       // 战法级合并：每个候选日期都拉快照，按 date:strategyId:code 与本地比对，不再按整日跳过。
       // 互斥：手动补全进行中时自动回填跳过本轮，下次打开再补。
       if (!isBackfillInFlight()) {
-        const autoDates = selectAutoDates(snapshotDates, AUTO_BACKFILL_DAYS);
+        // 【2026-12-19】轻量重跑只拉最近 recentDays 天（默认 5；定时/可见性触发传 1），避免全量扫。
+        const autoDates = selectAutoDates(snapshotDates, recentDays ?? AUTO_BACKFILL_DAYS);
         const autoResult = await backfillByStrategy(autoDates, { auto: true });
         out.added += autoResult.added;
         out.dates = [...new Set([...out.dates, ...autoDates.filter((d) => !autoResult.skippedDates.includes(d))])];
@@ -1004,6 +1008,36 @@ async function backfillByStrategy(
     setLastReport(report);
     return report;
   }, [backfillCloseSnapshots, recordStrategy, settleOpenRecords, getPendingDays]);
+
+  /**
+   * 【2026-12-19】收盘快照 backfill 时机竞态修复：
+   * runDailyCycle 只在 mount 跑一次；若用户 14:55-15:00 打开页面并在 15:05 后一直开着，
+   * 后端落盘的 close 记录永远不会被补进来。这里补两个触发：
+   *  ① 15:05 后每 90s 轻量重跑（只拉最近 1 天快照，backfillByStrategy 自带 in-flight 互斥）；
+   *  ② 页面 visibilitychange → visible 时重跑一次（覆盖切后台后回来）。
+   * 两者都只在「工作日 + 已过 15:05 + 页面可见」时触发；已覆盖/已有 close 记录由
+   * planStrategyMerge + canOverwriteWithClose + appendRecords 幂等保证不重复写。
+   */
+  useEffect(() => {
+    const runLight = () => {
+      if (!shouldAutoBackfill(new Date(), document.visibilityState === 'visible')) return;
+      backfillCloseSnapshots(LIGHT_BACKFILL_DAYS).catch(() => undefined);
+    };
+    let interval: ReturnType<typeof setInterval> | null = null;
+    const kickoff = setTimeout(() => {
+      runLight();
+      interval = setInterval(runLight, BACKFILL_INTERVAL_MS);
+    }, msUntilSnapshotWindow(new Date()));
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') runLight();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearTimeout(kickoff);
+      if (interval) clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [backfillCloseSnapshots]);
 
   return {
     records,

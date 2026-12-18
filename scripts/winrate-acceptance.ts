@@ -135,6 +135,10 @@ import {
   countLimitDownFromSpot, resolveLimitDown, limitPctOf, isSTName, LIMIT_DOWN_SOURCE,
 } from '../src/lib/limit-down-stats';
 import {
+  shouldAutoBackfill, msUntilSnapshotWindow, BACKFILL_INTERVAL_MS,
+  BACKFILL_AFTER_MINUTES, LIGHT_BACKFILL_DAYS, isBackfillWeekday, isAfterSnapshotTime,
+} from '../src/lib/backfill-timing';
+import {
   reconcilePlaceholderConflicts, countPlaceholderConflicts, isNoSignalPlaceholder,
 } from '../src/lib/placeholder-reconcile';
 import {
@@ -3963,6 +3967,87 @@ print("BOARD_RESILIENCE_OK")
   }
 }
 
+// ───────── 收盘 backfill 时机竞态修复（2026-12-19） ─────────
+function runBackfillTimingAssertion() {
+  section('Backfill 时机 T1：15:05 后 + 可见 + 工作日才触发');
+  {
+    const friday = new Date(2026, 11, 18, 14, 50, 0); // 周五 14:50
+    const after = new Date(2026, 11, 18, 15, 6, 0);   // 周五 15:06
+    const weekend = new Date(2026, 11, 19, 16, 0, 0); // 周六 16:00
+    check(!shouldAutoBackfill(friday, true), '15:05 前不触发（快照还没落盘）');
+    check(shouldAutoBackfill(after, true), '15:05 后 + 页面可见 → 触发');
+    check(!shouldAutoBackfill(after, false), '15:05 后但页面隐藏 → 不触发（省请求）');
+    check(!shouldAutoBackfill(weekend, true), '周末不触发');
+    check(isBackfillWeekday(friday) && !isBackfillWeekday(weekend), '工作日判定');
+    check(isAfterSnapshotTime(after) && !isAfterSnapshotTime(friday), '15:05 时刻判定');
+    check(BACKFILL_AFTER_MINUTES === 15 * 60 + 5, '15:05 常量正确（905 分钟）');
+  }
+
+  section('Backfill 时机 T2：首次定时器延迟（已过窗口立即；未到等 15:05；周末等间隔）');
+  {
+    const before = new Date(2026, 11, 18, 10, 0, 0);
+    const d = msUntilSnapshotWindow(before);
+    check(d > 0 && d <= 6 * 3600_000, `10:00 等到 15:05（${Math.round(d / 60000)} 分钟）`);
+    check(msUntilSnapshotWindow(new Date(2026, 11, 18, 15, 6, 0)) === 0, '已过 15:05 → 0ms 立即');
+    check(msUntilSnapshotWindow(new Date(2026, 11, 19, 16, 0, 0)) === BACKFILL_INTERVAL_MS,
+      '周末 → 常规间隔后重新判定');
+    check(BACKFILL_INTERVAL_MS >= 60_000 && BACKFILL_INTERVAL_MS <= 120_000,
+      '定时间隔在 1-2 分钟内（90s）');
+    check(LIGHT_BACKFILL_DAYS === 1, '轻量 backfill 只拉最近 1 天');
+  }
+
+  section('Backfill 时机 T3：定时重跑补上 close 覆盖（幂等）');
+  {
+    // 模拟：本地 39 条 intraday_late 待买入（以 1 条为代表），15:05 快照有同 key 的 close 命中
+    const date = '2026-12-18';
+    const localPending = {
+      id: 'local-1', date, strategyId: 'first-board', code: '603307',
+      priceSource: 'intraday_late', trade: { status: 'open', buyPrice: null },
+    } as any;
+    const closeHit = {
+      id: 'close-1', date, strategyId: 'first-board', code: '603307',
+      priceSource: 'close', trade: { status: 'open', buyPrice: null },
+    } as any;
+    const existingKeys = new Set([date + ':first-board:603307']);
+    const existingByKey = new Map([[date + ':first-board:603307', localPending]]);
+    const plan = planStrategyMerge({
+      date, strategies: [{ strategyId: 'first-board', hits: [{}] }],
+      existingKeys, existingByKey,
+      makeHit: () => closeHit, makeNoSignal: () => closeHit,
+    });
+    check(plan.toReplace.length === 1 && plan.toAdd.length === 0,
+      '15:05 后重跑：待买入+intraday_late 被 close 覆盖（不新增重复）');
+    // 已覆盖后再跑一次：close 记录不再被覆盖（幂等）
+    const plan2 = planStrategyMerge({
+      date, strategies: [{ strategyId: 'first-board', hits: [{}] }],
+      existingKeys, existingByKey: new Map([[date + ':first-board:603307', closeHit]]),
+      makeHit: () => closeHit, makeNoSignal: () => closeHit,
+    });
+    check(plan2.toAdd.length === 0 && plan2.toReplace.length === 0,
+      '已是 close 记录 → 重跑不再写（幂等）');
+  }
+
+  section('Backfill 时机 T4：hook 接线（定时 + visibilitychange + 轻量参数）');
+  {
+    const hook = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+    check(hook.includes('selectAutoDates(snapshotDates, recentDays ?? AUTO_BACKFILL_DAYS)'),
+      'backfillCloseSnapshots 接受 recentDays 参数（默认 5）');
+    check(hook.includes('backfillCloseSnapshots(LIGHT_BACKFILL_DAYS)'),
+      '定时/可见性触发传最近 1 天（轻量）');
+    check(/setInterval\(runLight, BACKFILL_INTERVAL_MS\)/.test(hook), '15:05 后每 90s 定时重跑');
+    check(hook.includes("document.addEventListener('visibilitychange', onVisibility)"),
+      'visibilitychange 监听已注册');
+    check(hook.includes("document.visibilityState === 'visible') runLight()"),
+      '切回 visible 触发一次补拉');
+    check(hook.includes('removeEventListener(\'visibilitychange\', onVisibility)') &&
+      hook.includes('clearInterval(interval)'), '卸载时清理定时器与监听（无泄漏）');
+    check(hook.includes('shouldAutoBackfill(new Date(), document.visibilityState === \'visible\')'),
+      '触发前走纯函数判定（工作日+15:05+可见）');
+    check(hook.includes('msUntilSnapshotWindow(new Date())'),
+      '首次定时器按 15:05 窗口计算延迟');
+  }
+}
+
 // ───────── 2026-12-13 C5/C8 并发与熔断消费 ─────────
 function runConcurrencyGuardAssertion() {
   section('并发 C5：sweep 互斥锁（静态接线 + 锁语义模拟）');
@@ -5646,7 +5731,8 @@ function runBackfillAssertion() {
     const scr = fs.readFileSync('src/components/WinRateScreen.tsx','utf8');
     const store = fs.readFileSync('src/hooks/useWinRateStore.ts','utf8');
     const app = fs.readFileSync('src/App.tsx','utf8');
-    check(rec.includes('selectAutoDates(snapshotDates, AUTO_BACKFILL_DAYS)'), '自动回填按快照尾部5天');
+    check(rec.includes('selectAutoDates(snapshotDates, recentDays ?? AUTO_BACKFILL_DAYS)'),
+      '自动回填默认按快照尾部5天（轻量重跑传 recentDays=1）');
     check(!rec.includes('const missing = snapshotDates.filter'), '整日跳过已移除');
     check(rec.includes('planStrategyMerge({') && rec.includes('existingKeys,'), '战法级合并复用 existingKeys');
     check(rec.includes('let backfillInFlight = false') && rec.includes('export function isBackfillInFlight'), '模块级互斥标记');
@@ -5802,6 +5888,7 @@ async function main() {
   runVisibleColumnsAssertion();
   runLimitDownAssertion();
   runBoardResilienceAssertion();
+  runBackfillTimingAssertion();
   runThreeRealismFixesAssertion();
   runCapabilityMatrixAssertion();
   runWatchAddedPriceAssertion();
