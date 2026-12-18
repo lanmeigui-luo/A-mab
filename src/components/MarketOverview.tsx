@@ -220,10 +220,32 @@ export function MarketOverview({ resp, error, stats, sentiment, turnover, onOpen
           )}
         </div>
 
+        {/* 【2026-12-18】跌停家数（替换原重复占位成交额卡）：主源东财跌停池 → 全市场快照统计 → stale 缓存。
+            明细不编造：跌停池未给「封死/炸板」细分，只显示数字 + 来源标签，不借用涨停池的炸板数据。 */}
         <div className="metric">
-          <div className="metric-label">成交额</div>
-          <div className="metric-value muted">待接入</div>
-          <div className="metric-note">沪深分市场成交额待接入（指数成交额已在卡片中体现）</div>
+          <div className="metric-label">
+            跌停家数
+            {sentiment?.limitDownSource && (
+              <span className="src-mini">{sentiment.limitDownSource}</span>
+            )}
+          </div>
+          {sentiment?.limitDownCount != null ? (
+            <>
+              <div className="metric-value">{sentiment.limitDownCount} 家跌停</div>
+              <div className={`metric-note${sentiment.limitDownIsStale ? ' warn-text' : ''}`}>
+                {sentiment.limitDownIsStale
+                  ? `数据有延迟（缓存快照${sentiment.limitDownStaleAgeMs != null
+                      ? ` · ${Math.round(sentiment.limitDownStaleAgeMs / 60000)} 分钟前`
+                      : ''}）`
+                  : (sentiment.limitDownSource ?? '东财跌停池')}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="metric-value muted">待接入</div>
+              <div className="metric-note">跌停池与全市场快照均未取到有效数据</div>
+            </>
+          )}
         </div>
       </div>
     </section>

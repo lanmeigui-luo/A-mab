@@ -131,6 +131,9 @@ import {
 } from '../src/lib/trade-table-sort';
 import { getVisibleColumns, HIDEABLE_COLUMNS, type ColumnRow } from '../src/lib/visible-columns';
 import {
+  countLimitDownFromSpot, resolveLimitDown, limitPctOf, isSTName, LIMIT_DOWN_SOURCE,
+} from '../src/lib/limit-down-stats';
+import {
   reconcilePlaceholderConflicts, countPlaceholderConflicts, isNoSignalPlaceholder,
 } from '../src/lib/placeholder-reconcile';
 import {
@@ -3763,6 +3766,98 @@ function runVisibleColumnsAssertion() {
   }
 }
 
+// ───────── 跌停家数卡（2026-12-18） ─────────
+function runLimitDownAssertion() {
+  section('跌停 LD1：接口正常出数（主源有限数含 0 直接采用，绝不降级）');
+  {
+    const r1 = resolveLimitDown(23, [{ code: '600001', name: '某股', changePct: -10 }]);
+    check(r1.count === 23 && r1.source === 'pool', '主源 23 家 → 直接用跌停池，source=pool');
+    // 用户拍板：0 是有效值，不触发降级
+    const r0 = resolveLimitDown(0, [{ code: '600001', name: '某股', changePct: -10 }]);
+    check(r0.count === 0 && r0.source === 'pool',
+      '主源 0 家是有效值 → 不降级到快照（快照里有跌停也不覆盖）');
+    const rNeg = resolveLimitDown(-1, []);
+    check(rNeg.count === -1 && rNeg.source === 'pool', '非有限数以外一律按主源（负数虽异常但不属降级条件）');
+  }
+
+  section('跌停 LD2：失败降级全市场快照统计（按板块规则 + 边界）');
+  {
+    // 板块幅度
+    check(limitPctOf('600001', '某股') === 10, '主板 10%');
+    check(limitPctOf('300001', '某股') === 20, '创业板 20%');
+    check(limitPctOf('688001', '某股') === 20, '科创板 20%');
+    check(limitPctOf('920001', '某股') === 30, '北交所 920 开头 30%');
+    check(limitPctOf('430001', '某股') === 30, '北交所 4 开头 30%');
+    check(limitPctOf('830001', '某股') === 30, '北交所 8 开头 30%');
+    check(isSTName('*ST 某某') && isSTName('S*ST某某') && isSTName(' ST某某 '), 'ST 变体识别（*ST/S*ST/带空格）');
+    check(limitPctOf('600001', '*ST某某') === 5, 'ST 按 5%');
+    // 容差：主板 ≤ -9.5%、双创 ≤ -19.5%、北交 ≤ -29.5%、ST ≤ -4.5%
+    const rows = [
+      { code: '600001', name: '主板跌停', changePct: -9.6, amountYuan: 1e6 },
+      { code: '600002', name: '主板临界', changePct: -9.4, amountYuan: 1e6 }, // 不算
+      { code: '300001', name: '创业跌停', changePct: -19.6, amountYuan: 1e6 },
+      { code: '300002', name: '创业临界', changePct: -19.4, amountYuan: 1e6 }, // 不算
+      { code: '920001', name: '北交跌停', changePct: -29.6, amountYuan: 1e6 },
+      { code: '600003', name: '*ST跌停', changePct: -4.6, amountYuan: 1e6 },
+      { code: '600004', name: 'null票', changePct: null, amountYuan: 1e6 }, // 不参与
+      { code: '600005', name: 'NaN票', changePct: NaN, amountYuan: 1e6 }, // 不参与
+      { code: '600006', name: '停牌票', changePct: -10, amountYuan: 0 }, // 停牌不参与
+      { code: '600007', name: '量0票', changePct: -10, volume: 0 }, // 成交量0不参与
+    ];
+    check(countLimitDownFromSpot(rows) === 4,
+      `快照统计跌停家数=4（主板/创业/北交/ST 各1，实际 ${countLimitDownFromSpot(rows)}）`);
+    const r = resolveLimitDown(null, rows);
+    check(r.count === 4 && r.source === 'spot', '主源 null → 降级快照统计，source=spot');
+    const rU = resolveLimitDown(undefined, rows);
+    check(rU.count === 4 && rU.source === 'spot', '主源 undefined → 降级快照统计');
+    check(countLimitDownFromSpot([{ code: '600001', name: 'null', changePct: null }]) === null,
+      '全为无效样本 → null（不假装 0 家）');
+  }
+
+  section('跌停 LD3：快照也失败 → none，由上层回退 stale 缓存');
+  {
+    const r = resolveLimitDown(null, null);
+    check(r.count === null && r.source === 'none', '主源失败 + 快照不可用 → source=none');
+    const r2 = resolveLimitDown(null, []);
+    check(r2.count === null && r2.source === 'none', '空快照 → none');
+    // 后端接线：只降级跌停字段，涨停/晋级率/炸板率不动；stale 标 is_stale
+    const srv = fs.readFileSync('server/index.mjs', 'utf8');
+    check(srv.includes("resolveLimitDown(primaryDown, spotForDown)"), '后端调用跌停降级纯函数');
+    check(srv.includes("primaryDown = data.ok ? data.limitDownCount : null"),
+      '主源失败 → primaryDown=null 触发降级');
+    check(srv.includes("rememberMarketSnapshot('sentiment-limitdown'"), '跌停成功时写入 stale 快照');
+    check(srv.includes("staleMarketSnapshot('sentiment-limitdown')"), '跌停失败时回退 stale 快照');
+    check(srv.includes('limitDownIsStale: limitDownStale'), '回退时标 limitDownIsStale（卡片显眼提示）');
+    check(srv.includes('limitUpCount: data.count ?? null') && srv.includes('...(await emotionExtras(data))'),
+      '涨停/晋级率/炸板率仍走原逻辑，未受跌停降级影响');
+    check(srv.includes("LIMIT_DOWN_SOURCE.SPOT"), '快照统计来源标签已透出');
+  }
+
+  section('跌停 LD4：前端类型与卡片接线（明细不编造 + 其余卡不动）');
+  {
+    const ty = fs.readFileSync('src/domain/types.ts', 'utf8');
+    check(ty.includes('limitDownCount?: number | null') && ty.includes('limitDownSource?: string | null'),
+      'SentimentStats 补跌停字段（修复断头路）');
+    check(ty.includes('limitDownIsStale?: boolean'), 'SentimentStats 补 stale 标记');
+    const comp = fs.readFileSync('src/components/MarketOverview.tsx', 'utf8');
+    check(comp.includes('跌停家数') && comp.includes('sentiment.limitDownCount'), '卡片标题与数值接线');
+    check(comp.includes('sentiment.limitDownSource'), '来源标签展示');
+    check(comp.includes('warn-text') && comp.includes('数据有延迟'), 'stale 提示显眼');
+    check(!comp.includes('沪深分市场成交额待接入（指数成交额已在卡片中体现）'), '红框占位卡已替换');
+    check(comp.includes('市场情绪') && comp.includes('{sentiment.limitUpCount ?? DASH} 家涨停'),
+      '市场情绪卡未动');
+    check(comp.includes('fmtAmount(turnover.totalYuan)'), '顶部成交额卡未动');
+    // 明细不编造：跌停卡不引用涨停池炸板字段
+    const card = comp.slice(comp.indexOf('跌停家数'), comp.indexOf('跌停家数') + 900);
+    check(!card.includes('brokenCount') && !card.includes('brokenRate'), '跌停卡不借用涨停池炸板明细');
+    // TS 与 .mjs 双实现口径一致性（交叉断言）
+    const mjs = fs.readFileSync('server/limit-down-stats.mjs', 'utf8');
+    check(mjs.includes('if (isSTName(name)) return 5;') && mjs.includes('/^(920|4|8)/.test(c)') &&
+      mjs.includes('return 20;') && mjs.includes('return 10;'), '后端 .mjs 与前端 TS 板块规则一致');
+    check(mjs.includes('c <= -(limit - 0.5)'), '后端 .mjs 容差口径一致');
+  }
+}
+
 // ───────── 2026-12-13 C5/C8 并发与熔断消费 ─────────
 function runConcurrencyGuardAssertion() {
   section('并发 C5：sweep 互斥锁（静态接线 + 锁语义模拟）');
@@ -5600,6 +5695,7 @@ async function main() {
   runConcurrencyGuardAssertion();
   runTradeTableSortAssertion();
   runVisibleColumnsAssertion();
+  runLimitDownAssertion();
   runThreeRealismFixesAssertion();
   runCapabilityMatrixAssertion();
   runWatchAddedPriceAssertion();

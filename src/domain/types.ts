@@ -124,6 +124,13 @@ export interface SentimentStats {
   maxBoard: number | null;
   brokenCount: number | null;
   brokenRate: number | null;
+  /** 跌停家数（东财跌停池主源；失败降级全市场快照统计，再失败回退 stale） */
+  limitDownCount?: number | null;
+  /** 跌停数据来源标签：AkShare（东财跌停池）/ 全市场快照统计（跌停）/ 缓存快照 */
+  limitDownSource?: string | null;
+  /** 跌停数据是缓存回退（数据有延迟） */
+  limitDownIsStale?: boolean;
+  limitDownStaleAgeMs?: number | null;
   /** 晋级率：昨日连板池今日继续封板比例；池 <10 家为 null */
   promoteRate?: number | null;
   promotePoolSize?: number | null;

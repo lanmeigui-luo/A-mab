@@ -18,6 +18,7 @@ import * as tencent from './sources/tencent.mjs';
 import * as sina from './sources/sina.mjs';
 import * as rankSrc from './sources/sina_rank.mjs';
 import { resolveTrack, sourceOrderFor, klineSourceOrderFor, TRACK } from './source-track.mjs';
+import { resolveLimitDown, LIMIT_DOWN_SOURCE } from './limit-down-stats.mjs';
 import {
   createHealthState, recordFailure, recordSuccess, onProbeResult, shouldProbe,
   isSourceUsable, checkPriceDeviation, shouldUpdatePriceBaseline, statusLabel, SOURCE_STATE,
@@ -1067,9 +1068,42 @@ async function marketTurnover() {
       return json(res, 200, data.available ? data : (staleMarketSnapshot('market-stats') ?? data));
     }
 
-    // 市场情绪：涨停池（涨停家数 / 连板高度 / 炸板率）
+    // 市场情绪：涨停池（涨停家数 / 连板高度 / 炸板率）+ 跌停家数（主源跌停池 → 全市场快照降级 → stale 缓存）
     if (p === '/api/sentiment') {
       const data = await withCache('sentiment', 30000, () => sidecar('/market/limitup'));
+      // 【2026-12-18】跌停字段独立降级：主源 limitDownCount===0 是有效值（当天确实没跌停），
+      // 只有 null/undefined/非有限数（接口失败或字段缺失）才降级全市场快照统计。
+      // 涨停/晋级率/炸板率一律不受影响（只降级跌停字段）。
+      const primaryDown = data.ok ? data.limitDownCount : null;
+      let spotForDown = null;
+      if (!(typeof primaryDown === 'number' && Number.isFinite(primaryDown))) {
+        // 快照端点失败时 spot 返回 ok:false，resolveLimitDown 会判 none → 走 stale 回退
+        try {
+          const snap = await sidecar('/market/spot');
+          if (snap?.ok && Array.isArray(snap.rows)) spotForDown = snap.rows;
+        } catch { /* 落 none → stale */ }
+      }
+      const down = resolveLimitDown(primaryDown, spotForDown);
+      let limitDownCount = down.count;
+      let limitDownSource = down.source === 'pool' ? LIMIT_DOWN_SOURCE.POOL
+        : down.source === 'spot' ? LIMIT_DOWN_SOURCE.SPOT : null;
+      let limitDownStale = false;
+      let limitDownStaleAgeMs = null;
+      if (down.source === 'pool' || down.source === 'spot') {
+        // 成功（含快照统计）→ 记入跌停专用 stale 快照，供下次失败时回退
+        rememberMarketSnapshot('sentiment-limitdown', {
+          available: true, limitDownCount, limitDownSource,
+        });
+      } else {
+        // 主源与快照都失败 → 回退上一次成功缓存并标 is_stale（不伪造 0）
+        const stale = staleMarketSnapshot('sentiment-limitdown');
+        if (stale) {
+          limitDownCount = stale.limitDownCount;
+          limitDownSource = LIMIT_DOWN_SOURCE.STALE;
+          limitDownStale = true;
+          limitDownStaleAgeMs = stale.staleAgeMs;
+        }
+      }
       return json(res, 200, {
         available: !!data.ok,
         reason: data.ok ? null : data.reason,
@@ -1077,8 +1111,10 @@ async function marketTurnover() {
         maxBoard: data.maxBoard ?? null,
         brokenCount: data.brokenCount ?? null,
         brokenRate: data.brokenRate ?? null,
-        // 跌停家数：隔夜持股法的退潮门禁（跌停 > 30 家强制空仓）
-        limitDownCount: data.limitDownCount ?? null,
+        limitDownCount,
+        limitDownSource,
+        limitDownIsStale: limitDownStale,
+        limitDownStaleAgeMs,
         // 晋级率与「昨日涨停今日表现」：昨日涨停池 + 今日行情真算（需求第五章情绪指标）
         ...(await emotionExtras(data)),
         sourceLabel: 'AkShare（东财涨停池）',
