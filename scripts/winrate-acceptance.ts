@@ -4048,6 +4048,45 @@ function runBackfillTimingAssertion() {
   }
 }
 
+// ───────── backfill toReplace 丢弃 bug（2026-12-20 运行时取证） ─────────
+function runBackfillReplaceAssertion() {
+  section('Backfill 覆盖 R1：planStrategyMerge 的 toReplace 必须被消费（真实数据形态）');
+  {
+    // 真实 12-18 场景：本地 39 条 intraday_late 待买入，快照 11 战法 39 hits
+    const date = '2026-12-18';
+    const localPending = (code: string, sid: string) => ({
+      id: 'L-' + code, date, strategyId: sid, code, priceSource: 'intraday_late',
+      trade: { status: 'open', buyPrice: null },
+    } as any);
+    const locals = ['603307', '002255', '002031'].map(c => localPending(c, 'first-board'));
+    const existingKeys = new Set(locals.map(r => date + ':' + r.strategyId + ':' + r.code));
+    const existingByKey = new Map(locals.map(r => [date + ':' + r.strategyId + ':' + r.code, r]));
+    const snapHits = ['603307', '002255', '002031'].map(c => ({ code: c, name: '股' + c }));
+    const plan = planStrategyMerge({
+      date, strategies: [{ strategyId: 'first-board', hits: snapHits }],
+      existingKeys, existingByKey,
+      makeHit: (h: any, s: any) => ({ date, strategyId: s.strategyId, code: h.code, priceSource: 'close' } as any),
+      makeNoSignal: (s: any) => ({ date, strategyId: s.strategyId, code: 'NONE', priceSource: 'close' } as any),
+    });
+    check(plan.toReplace.length === 3 && plan.toAdd.length === 0,
+      `可覆盖记录进 toReplace（${plan.toReplace.length}），不在 toAdd（${plan.toAdd.length}）`);
+    // 若只取 toAdd（旧 bug），替换数为 0
+    const oldBug = plan.toAdd.filter(r => existingKeys.has(date + ':' + r.strategyId + ':' + r.code));
+    check(oldBug.length === 0, '旧实现只取 toAdd → 可覆盖数为 0（复现 bug）');
+  }
+
+  section('Backfill 覆盖 R2：组件接线（toAdd→append / toReplace→replace，不再二次分类）');
+  {
+    const hook = fs.readFileSync('src/hooks/useWinRateRecorder.ts', 'utf8');
+    check(hook.includes('const added = plan.toAdd.filter(Boolean)'), '用 plan.toAdd 作为新增源');
+    check(hook.includes('const replaced = plan.toReplace.filter(Boolean)'), '用 plan.toReplace 作为覆盖源（核心修复）');
+    check(hook.includes('replacePendingRecords(replaced)') && hook.includes('appendRecords(added)'),
+      '覆盖走 replacePendingRecords、新增走 appendRecords');
+    check(!/\}\)\.toAdd;/.test(hook), '不再出现「只取 .toAdd」的旧写法');
+    check(!/const replaced = toAdd\.filter/.test(hook), '不再从 toAdd 二次分类出 replaced');
+  }
+}
+
 // ───────── 2026-12-13 C5/C8 并发与熔断消费 ─────────
 function runConcurrencyGuardAssertion() {
   section('并发 C5：sweep 互斥锁（静态接线 + 锁语义模拟）');
@@ -5889,6 +5928,7 @@ async function main() {
   runLimitDownAssertion();
   runBoardResilienceAssertion();
   runBackfillTimingAssertion();
+  runBackfillReplaceAssertion();
   runThreeRealismFixesAssertion();
   runCapabilityMatrixAssertion();
   runWatchAddedPriceAssertion();

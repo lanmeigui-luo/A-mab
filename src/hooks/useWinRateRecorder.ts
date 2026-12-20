@@ -817,16 +817,14 @@ async function backfillByStrategy(
             const k = d + ':' + strat.strategyId + ':NONE';
             return byKey.get(k) as WinRateRecord;
           },
-        }).toAdd;
-        const toAdd = plan.filter(Boolean);
-        const replaced = toAdd.filter((r) => existingKeys.has(r.date + ':' + r.strategyId + ':' + r.code));
-        const added = toAdd.filter((r) => !existingKeys.has(r.date + ':' + r.strategyId + ':' + r.code));
-        // 覆盖：先移除旧记录，再追加新记录（store 无按业务键替换 API）
-        if (replaced.length) {
-          {
-            replacePendingRecords(replaced);
-          }
-        }
+        });
+        // 【2026-12-20 修复】必须分别消费 toAdd 与 toReplace：
+        // 旧实现只取 .toAdd 再按 existingKeys 二次分类，而 planStrategyMerge 已把
+        // 「可覆盖的待买入 intraday_late」放进 toReplace（不在 toAdd）——导致 39 条 close 记录
+        // 被静默丢弃，backfill 跑多少次都覆盖不了。这里直接用纯函数的两个结果，不重复分类。
+        const added = plan.toAdd.filter(Boolean);
+        const replaced = plan.toReplace.filter(Boolean);
+        if (replaced.length) replacePendingRecords(replaced);
         if (added.length) appendRecords(added);
         out.added += added.length;
         out.replaced += replaced.length;
