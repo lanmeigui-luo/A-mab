@@ -3869,14 +3869,20 @@ function runBoardResilienceAssertion() {
   {
     const py = fs.readFileSync('sidecar/server.py', 'utf8');
     check(py.includes('_last_good = {}'), '独立 last-good 缓存存在');
-    check(/if data and data\.get\("ok"\):\s*\n\s*with _cache_lock:\s*\n\s*_cache\[key\]/.test(py),
-      'cached() 只缓存成功结果（失败不写 TTL 缓存，防故障放大）');
+    check(/if data and data\.get\("ok"\) and not data\.get\("is_stale"\):/.test(py),
+      'cached() 只缓存非 stale 的成功结果（失败与 stale 都不写 TTL，防故障放大）');
     check(py.includes('def last_good(key):') && py.includes('def remember_good(key, data, payload):'),
       'last-good 读写函数存在');
+    check(py.includes('EM_PUSH2_BACKOFF_SEC') && py.includes('def is_em_push2_blocked()') &&
+      py.includes('def mark_em_push2_blocked()'), '东财 push2 限流退避机制存在');
     const fn = py.slice(py.indexOf('def board_list('), py.indexOf('def kline_min('));
-    check(/for attempt in range\(2\)/.test(fn), '新浪主源有限重试 2 次');
-    check(fn.includes('time.sleep(0.4)'), '重试带间隔（避免立刻重试被限流）');
-    check(py.includes('stock_board_industry_name_em'), '东财行业板块降级接口接入');
+    check(/for attempt in range\(3\)/.test(fn), '新浪主源有限重试 3 次');
+    check(fn.includes('time.sleep(0.8)'), '重试间隔 0.8s（避免立刻重试被限流）');
+    check(fn.includes('is_em_push2_blocked()') && fn.includes('限流退避中，跳过'),
+      '东财限流退避期内直接跳过不打接口');
+    check(fn.includes('btype in ("industry", "concept")'), '东财备源仅行业/概念，地域永远新浪');
+    check(py.includes('stock_board_industry_name_em') && py.includes('stock_board_concept_name_em'),
+      '东财行业+概念备源接口都接入');
     check(fn.includes('last_good("board:list:" + btype)'), '全失败回退最近成功缓存');
     check(fn.includes('"is_stale": True'), '回退时标 is_stale（数据有延迟）');
     check(fn.includes('"degradedReason"'), '留降级原因供复盘');
@@ -3937,6 +3943,14 @@ with mock.patch.object(m.ak, "stock_sector_spot", side_effect=ValueError("Expect
     bad = m.cached("board:list:industry", 30, lambda: m.board_list("industry"))
 assert bad.get("ok") is False, "纯失败应返回 ok:false"
 assert "board:list:industry" not in m._cache, "失败结果不应进 TTL 缓存"
+# 场景5：last-good stale 回退结果带 is_stale:true → cached() 不写 TTL 缓存（下次立即重算）
+m._cache.clear(); m._last_good.clear()
+m.remember_good("board:list:industry", {"ok": True}, {"rows": [{"label":"x","name":"缓存板块"}]})
+with mock.patch.object(m.ak, "stock_sector_spot", side_effect=ValueError("Expecting value")), \\
+     mock.patch.object(m.ak, "stock_board_industry_name_em", side_effect=RuntimeError("blocked")):
+    stale = m.cached("board:list:industry", 30, lambda: m.board_list("industry"))
+assert stale.get("is_stale") and stale.get("ok"), "场景5应返回 stale 成功结果"
+assert "board:list:industry" not in m._cache, "stale 结果不应进 TTL 缓存（下次请求立即重算）"
 print("BOARD_RESILIENCE_OK")
 `;
     const PY = 'C:/Users/tony/.workbuddy/binaries/python/envs/default/Scripts/python.exe';
@@ -3944,7 +3958,7 @@ print("BOARD_RESILIENCE_OK")
       const out = execFileSync(PY, ['-c', pyScript], {
         encoding: 'utf8', cwd: process.cwd(), maxBuffer: 4 * 1024 * 1024, timeout: 60000,
       });
-      check(out.includes('BOARD_RESILIENCE_OK'), '四场景行为测试通过（东财降级/缓存回退/正常恢复/失败不缓存）');
+      check(out.includes('BOARD_RESILIENCE_OK'), '五场景行为测试通过（新浪成功/东财降级/stale回退/失败不缓存/stale不缓存）');
     } catch (e: any) {
       const msg = (e?.stdout || '') + (e?.stderr || '') + String(e?.message || '');
       check(false, '四场景行为测试失败：' + msg.slice(0, 300));

@@ -91,6 +91,19 @@ _cache_lock = threading.Lock()
 # 与 _cache 分离的原因：_cache 现在只缓存成功结果（失败不缓存，防故障连续放大 30s），
 # 而 last-good 需要跨失败周期长期保留，直到下一次真正成功才覆盖。
 _last_good = {}
+# 【2026-12-22】东财 push2 限流退避：命中 Push2RateLimitError 后 N 秒内不再尝试东财，
+# 避免「等待期间重复调用会延长限流」。线程内标志即可（sidecar 单线程 handler）。
+_em_push2_blocked_until = 0.0
+EM_PUSH2_BACKOFF_SEC = 300  # 首次限流约 5 分钟恢复，与错误提示一致
+
+
+def is_em_push2_blocked():
+    return time.time() < _em_push2_blocked_until
+
+
+def mark_em_push2_blocked():
+    global _em_push2_blocked_until
+    _em_push2_blocked_until = time.time() + EM_PUSH2_BACKOFF_SEC
 
 
 def cached(key, ttl, producer):
@@ -102,7 +115,10 @@ def cached(key, ttl, producer):
     data = producer()
     # 【2026-12-18】失败结果不写 TTL 缓存：旧实现 ok:false 也缓存 30s，
     # 上游恢复后仍持续报错直到缓存过期，是「JSONDecodeError 反复出现」的放大器。
-    if data and data.get("ok"):
+    # 【2026-12-22】stale 回退结果（ok:true 但 is_stale:true）也不能写 TTL 缓存：
+    # 否则 last-good 会被缓存 30s，上游恢复后仍显示「数据有延迟」直到过期。
+    # 不写 → 下一次请求立即重算，第一时间拿到真数据。
+    if data and data.get("ok") and not data.get("is_stale"):
         with _cache_lock:
             _cache[key] = {"at": now, "data": data}
     return {**data, "cached": False}
@@ -180,29 +196,37 @@ def _board_rows_from_sina(indicator):
     return out
 
 
-def _board_rows_from_em():
+def _board_rows_from_em(btype="industry"):
     """
-    东财行业板块降级（stock_board_industry_name_em）。东财实际 push2 可能被限流，
-    这里只做字段映射与容错，失败由调用方捕获继续降级到 last-good。
-    仅 industry 有对应接口；概念/地域东财无同名接口，返回 None 跳过。
-    字段缺失一律 None，绝不编造（与新浪口径一致）。
+    东财板块第二备源（行业/概念；地域无东财接口，调用方不会调这里）。
+    东财 push2 常被限流：调用方会先检查 is_em_push2_blocked() 并在命中时跳过。
+    字段映射（东财行业/概念字段一致）：
+      板块代码→label、板块名称→name、涨跌幅→changePct、涨跌额→change、
+      领涨股票-代码→leadCode、领涨股票→leadName、领涨股票-涨跌幅→leadChangePct；
+      东财无「公司家数/平均价格/总成交量/总成交额/个股当前价」→ 一律 None，不编造。
     """
-    df = ak.stock_board_industry_name_em()
-    rows = df_records(df)
+    if is_em_push2_blocked():
+        return None  # 限流退避期内直接跳过，不打接口（避免延长限流）
+    try:
+        df = ak.stock_board_industry_name_em() if btype == "industry" else ak.stock_board_concept_name_em()
+    except Exception as e:
+        if "Push2RateLimit" in type(e).__name__ or "push2" in str(e).lower() or "限流" in str(e):
+            mark_em_push2_blocked()
+        raise
     out = []
-    for r in rows:
+    for r in df_records(df):
         out.append({
             "label": r.get("板块代码") or r.get("板块名称"),
             "name": r.get("板块名称"),
-            "count": r.get("上涨家数") if r.get("上涨家数") is not None else None,
+            "count": None,  # 东财无「公司家数」（上涨家数不是公司家数，不能混用）
             "avgPrice": None,
-            "change": None,
+            "change": r.get("涨跌额"),
             "changePct": r.get("涨跌幅"),
-            "volume": r.get("总成交量"),
-            "amount": r.get("总成交额"),
-            "leadCode": r.get("领涨股票"),
+            "volume": None,  # 东财板块列表无成交量字段
+            "amount": None,  # 东财板块列表无成交额字段
+            "leadCode": r.get("领涨股票-代码"),
             "leadName": r.get("领涨股票"),
-            "leadChangePct": None,
+            "leadChangePct": r.get("领涨股票-涨跌幅"),
             "leadPrice": None,
         })
     return out
@@ -210,21 +234,18 @@ def _board_rows_from_em():
 
 def board_list(btype="industry"):
     """
-    板块列表（新浪主源 → 东财行业降级 → 最近成功缓存回退）。
-    选择新浪而非同花顺的理由：
-      1. 行业/概念/地域三类接口一致，返回的 label 可直接用于下钻成分股
-      2. 响应快（150-260ms）
-      3. 同花顺概念板块行情接口实测返回两个月前的数据，不可用于实时排序
-    【2026-12-18 多级容灾】新浪重试 2 次（间隔 0.4s）→ 东财 industry 降级 →
-    last-good 回退并标 is_stale（数据有延迟，不空白）。
+    板块列表（新浪主源 → 东财第二备源【行业/概念，限流时跳过】 → 最近成功缓存回退）。
+    选择新浪作主源：三类接口一致、响应快、label 可直接下钻；同花顺概念实测两个月前数据不可用。
+    【2026-12-22】新浪重试 3 次、间隔 0.8s；东财仅行业/概念且 push2 非限流时才试，
+    地域永远新浪；stale 回退不写 TTL 缓存（见 cached），下次请求立即重算。
     """
     t0 = time.time()
     indicator = SECTOR_INDICATOR.get(btype, "行业")
     errors = []
     out = None
     used_source = "sina"
-    # ① 新浪主源：有限重试 2 次（带间隔），应对瞬时 JSONDecodeError
-    for attempt in range(2):
+    # ① 新浪主源：3 次重试、间隔 0.8s，应对瞬时 JSONDecodeError
+    for attempt in range(3):
         try:
             out = _board_rows_from_sina(indicator)
             if out:
@@ -233,18 +254,21 @@ def board_list(btype="industry"):
             errors.append(f"新浪第{attempt+1}次返回空数据")
         except Exception as e:
             errors.append(f"新浪第{attempt+1}次：{type(e).__name__}: {str(e)[:100]}")
-        if attempt == 0:
-            time.sleep(0.4)  # 短暂间隔，避免立刻重试被限流
-    # ② 东财降级（仅行业；概念/地域无对应接口，跳过）
-    if not out and btype == "industry":
-        try:
-            out = _board_rows_from_em()
-            if out:
-                used_source = "eastmoney"
-            else:
-                out = None
-        except Exception as e:
-            errors.append(f"东财降级：{type(e).__name__}: {str(e)[:100]}")
+        if attempt < 2:
+            time.sleep(0.8)  # 间隔，避免立刻重试被限流
+    # ② 东财第二备源：仅行业/概念；地域无东财接口；限流退避期内直接跳过不打
+    if not out and btype in ("industry", "concept"):
+        if is_em_push2_blocked():
+            errors.append("东财 push2 限流退避中，跳过")
+        else:
+            try:
+                out = _board_rows_from_em(btype)
+                if out:
+                    used_source = "eastmoney"
+                else:
+                    out = None
+            except Exception as e:
+                errors.append(f"东财备源：{type(e).__name__}: {str(e)[:100]}")
     # ③ 最近成功缓存回退（不空白，标数据有延迟）
     if not out:
         good = last_good("board:list:" + btype)
