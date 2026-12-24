@@ -132,8 +132,9 @@ export function WinRateTradeTable({ records, onSelect }: Props) {
   const [filterDate, setFilterDate] = useState('');
   useEffect(() => {
     // 【2026-12-14】排序变化也回第 1 页：保证第 1 页显示全局排序后的前 100 名
+    // 【2026-12-24】records 变化（如股票分类筛选切换）也回第 1 页，避免停在第 2 页看到空表
     setPage(1);
-  }, [statusFilter, pageSize, searchKeyword, filterStrategy, filterDate, sortState]);
+  }, [statusFilter, pageSize, searchKeyword, filterStrategy, filterDate, sortState, records]);
 
   // 【持仓浮盈】一次性提取所有 open + 有买入价的 fullCode，用 usePolling 30s 批量拉现价。
   // 失败保留上次数据（usePolling 自带），拿不到就回退 '—'，绝不在渲染循环里单只请求。

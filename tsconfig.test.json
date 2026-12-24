@@ -37,6 +37,7 @@
     "src/lib/visible-columns.ts",
     "src/lib/limit-down-stats.ts",
     "src/lib/backfill-timing.ts",
+    "src/lib/stock-board.ts",
     "src/lib/settle-guards.ts",
     "src/lib/trade-markers.ts",
     "src/lib/placeholder-reconcile.ts",

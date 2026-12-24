@@ -20,7 +20,7 @@ import {
   evaluateIntradayMaBreakdown, INTRADAY_MA_BREAKDOWN_WHITELIST,
   evaluateIntradayTrigger,
 } from '../src/lib/intraday-trigger';
-import { computeWinRateStats } from '../src/lib/winrate-stats';
+import { computeWinRateStats, filterWinRateRecords } from '../src/lib/winrate-stats';
 import {
   tradeTriggerPrice,
   tradeRuleNote,
@@ -138,6 +138,7 @@ import {
   shouldAutoBackfill, msUntilSnapshotWindow, BACKFILL_INTERVAL_MS,
   BACKFILL_AFTER_MINUTES, LIGHT_BACKFILL_DAYS, isBackfillWeekday, isAfterSnapshotTime,
 } from '../src/lib/backfill-timing';
+import { classifyBoard, normalizeStockCode, STOCK_BOARD_LABELS } from '../src/lib/stock-board';
 import {
   reconcilePlaceholderConflicts, countPlaceholderConflicts, isNoSignalPlaceholder,
 } from '../src/lib/placeholder-reconcile';
@@ -2772,8 +2773,8 @@ function runToolbarFilterAssertion() {
     const table = fs.readFileSync('src/components/WinRateTradeTable.tsx', 'utf8');
     check(table.includes('searchKeyword') && table.includes('filterStrategy') && table.includes('filterDate'),
           '三个条件均已接入表格状态');
-    check(table.includes('[statusFilter, pageSize, searchKeyword, filterStrategy, filterDate, sortState]'),
-          '筛选/排序变化时分页重置到第 1 页');
+    check(table.includes('[statusFilter, pageSize, searchKeyword, filterStrategy, filterDate, sortState, records]'),
+          '筛选/排序/记录集变化时分页重置到第 1 页');
   }
 }
 
@@ -3609,7 +3610,7 @@ function runTradeTableSortAssertion() {
     check(comp.includes('sortTradeRecords(displayRows, sortState.key, sortState.order)'),
       '排序作用于过滤+派生后的完整 displayRows（切片前）');
     check(comp.includes('paginate(rows, page, pageSize)'), '分页切片在排序之后');
-    check(comp.includes('filterDate, sortState]'), '排序状态变化重置分页回第 1 页');
+    check(comp.includes('filterDate, sortState, records]'), '排序/记录集变化重置分页回第 1 页');
     check((comp.match(/toggleSort\('/g) ?? []).length === 10, '10 个表头绑定点击排序');
     check((comp.match(/className="num wr-th-sort"/g) ?? []).length === 5 &&
       (comp.match(/className="wr-th-sort"/g) ?? []).length === 5,
@@ -4098,6 +4099,83 @@ function runBackfillReplaceAssertion() {
       '覆盖走 replacePendingRecords、新增走 appendRecords');
     check(!/\}\)\.toAdd;/.test(hook), '不再出现「只取 .toAdd」的旧写法');
     check(!/const replaced = toAdd\.filter/.test(hook), '不再从 toAdd 二次分类出 replaced');
+  }
+}
+
+// ───────── 股票分类筛选（2026-12-24） ─────────
+function runStockBoardAssertion() {
+  section('板块分类 SB1：classifyBoard 边界');
+  {
+    // 科创板 688/689
+    check(classifyBoard('688001') === 'star' && classifyBoard('689009') === 'star', '科创板 688/689');
+    // 创业板 300/301
+    check(classifyBoard('300130') === 'gem' && classifyBoard('301001') === 'gem', '创业板 300/301');
+    // 北交所 920/4/8（覆盖 43/83/87）
+    check(classifyBoard('920001') === 'bse' && classifyBoard('430047') === 'bse' &&
+      classifyBoard('830001') === 'bse' && classifyBoard('870001') === 'bse', '北交所 920/4/8');
+    // 主板 60/00（沪600/601/603/605，深000/001/002/003）
+    for (const c of ['600519', '601318', '603307', '605001', '000001', '001001', '002255', '003001']) {
+      check(classifyBoard(c) === 'main', `主板 ${c}`);
+    }
+    // 带前缀 fullCode
+    check(classifyBoard('sh688001') === 'star' && classifyBoard('sz300130') === 'gem' &&
+      classifyBoard('bj920001') === 'bse' && classifyBoard('SH600519') === 'main',
+      '剥 sh/sz/bj 前缀（大小写不敏感）');
+    check(normalizeStockCode('sz300130') === '300130', 'normalizeStockCode 剥前缀');
+    // 非法/占位
+    check(classifyBoard('NONE') === null && classifyBoard('') === null && classifyBoard(null) === null &&
+      classifyBoard(undefined) === null, 'NONE/空串/null/undefined → null');
+    check(classifyBoard('60051') === null && classifyBoard('6005199') === null &&
+      classifyBoard('ABCDEF') === null && classifyBoard('sh') === null, '非法长度/非数字 → null');
+    check(STOCK_BOARD_LABELS.main === '主板' && STOCK_BOARD_LABELS.star === '科创板' &&
+      STOCK_BOARD_LABELS.gem === '创业板' && STOCK_BOARD_LABELS.bse === '北交所',
+      'STOCK_BOARD_LABELS 文案齐全');
+  }
+
+  section('板块分类 SB2：filterWinRateRecords / computeWinRateStats 按板块联动');
+  {
+    const mkRec = (code: string, ret = 2): WinRateRecord => ({
+      ...makeRec({ date: '2026-12-22', code, buyLow: 10, buyHigh: 11, stop: 9, target1: 11, target2: 12 }),
+      priceSource: 'close',
+      trade: { ...makeRec({ date: '2026-12-22', code }).trade, status: 'closed', sellDate: '2026-12-23',
+        buyPrice: 10, sellPrice: 10 + ret, holdDays: 1, returnPct: ret, sellReason: 'target1' },
+    } as WinRateRecord);
+    const recs = [
+      mkRec('688001', 5), mkRec('689009', 3),   // 科创板 2
+      mkRec('300130', 1),                        // 创业板 1
+      mkRec('600519', 2),                        // 主板 1
+      mkRec('920001', -1),                       // 北交所 1
+      { ...mkRec('NONE', 0), trade: { ...mkRec('NONE').trade, status: 'empty' } } as WinRateRecord, // 占位
+    ];
+    check(filterWinRateRecords(recs, { board: 'star' }).length === 2, '选科创板只保留 688/689 两条');
+    check(filterWinRateRecords(recs, { board: 'gem' }).length === 1, '选创业板 1 条');
+    check(filterWinRateRecords(recs, { board: 'main' }).length === 1, '选主板 1 条');
+    check(filterWinRateRecords(recs, { board: 'bse' }).length === 1, '选北交所 1 条');
+    check(filterWinRateRecords(recs, {}).length === recs.length,
+      '选全部（不传 board）全保留，含 NONE 占位');
+    const stats = computeWinRateStats(recs, { board: 'star', excludeAnomaly: true });
+    check(stats.byStrategy.reduce((n, s) => n + s.total, 0) === 2, 'computeWinRateStats 按板块联动（概览卡/排行榜）');
+  }
+
+  section('板块分类 SB3：组件接线（按钮组/联动范围/分页重置）');
+  {
+    const scr = fs.readFileSync('src/components/WinRateScreen.tsx', 'utf8');
+    check(scr.includes('const [boardFilter, setBoardFilter] = useState<BoardFilter>(\'all\')'),
+      'boardFilter state 默认「全部」');
+    check(scr.includes('BOARD_OPTIONS.map') && scr.includes('setBoardFilter(o.v)'),
+      '「股票分类」按钮组已渲染');
+    check(scr.includes('board: boardFilter === \'all\' ? undefined : boardFilter'),
+      'filter 与 chartRecords/equityRecords 均带 board 字段');
+    check((scr.match(/board: boardFilter === 'all' \? undefined : boardFilter/g) ?? []).length === 3,
+      'filter / chartRecords / equityRecords 三处全部联动（无遗漏）');
+    check(scr.includes('boardFilter]);') || scr.includes('src, boardFilter]'),
+      'useMemo 依赖含 boardFilter');
+    const tbl = fs.readFileSync('src/components/WinRateTradeTable.tsx', 'utf8');
+    check(/\}, \[statusFilter, pageSize, searchKeyword, filterStrategy, filterDate, sortState, records\]\)/.test(tbl),
+      'records 变化（含分类切换）时交易明细分页重置回第 1 页');
+    const st = fs.readFileSync('src/lib/winrate-stats.ts', 'utf8');
+    check(st.includes('if (filter.board && classifyBoard(r.code) !== filter.board) return false;'),
+      'filterWinRateRecords 内按 classifyBoard 判定');
   }
 }
 
@@ -5943,6 +6021,7 @@ async function main() {
   runBoardResilienceAssertion();
   runBackfillTimingAssertion();
   runBackfillReplaceAssertion();
+  runStockBoardAssertion();
   runThreeRealismFixesAssertion();
   runCapabilityMatrixAssertion();
   runWatchAddedPriceAssertion();

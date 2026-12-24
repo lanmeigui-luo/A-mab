@@ -15,9 +15,11 @@ import type { TradePlan } from '@/domain/strategy';
 import { EquityCurveChart } from './charts/EquityCurveChart';
 import { HoldDaysWinRateChart } from './charts/HoldDaysWinRateChart';
 import { SellReasonDistributionChart } from './charts/SellReasonDistributionChart';
+import { STOCK_BOARD_LABELS, type StockBoard } from '../lib/stock-board';
 
 type TimeRange = '1w' | '1m' | '3m' | '1y' | 'all';
 type SrcFilter = 'all' | PriceSource;
+type BoardFilter = 'all' | StockBoard;
 
 const TIME_RANGES: { v: TimeRange; l: string; days: number | null }[] = [
   { v: '1w', l: '近1周', days: 7 },
@@ -31,6 +33,14 @@ const SRC_OPTIONS: { v: SrcFilter; l: string }[] = [
   { v: 'all', l: '全部' },
   { v: 'intraday_late', l: '盘中尾盘' },
   { v: 'close', l: '收盘' },
+];
+
+const BOARD_OPTIONS: { v: BoardFilter; l: string }[] = [
+  { v: 'all', l: '全部' },
+  { v: 'main', l: STOCK_BOARD_LABELS.main },
+  { v: 'star', l: STOCK_BOARD_LABELS.star },
+  { v: 'gem', l: STOCK_BOARD_LABELS.gem },
+  { v: 'bse', l: STOCK_BOARD_LABELS.bse },
 ];
 
 function localDateStr(d = new Date()): string {
@@ -123,6 +133,8 @@ function WinRateScreenInner({
   // 默认展示全部来源：收盘快照补拉的记录是 priceSource='close'，
   // 旧默认值 'intraday_late' 会让这些记录在明细表里完全不可见（口径隔离提示见概览卡）。
   const [src, setSrc] = useState<SrcFilter>('all');
+  // 股票分类筛选：全部时不限制（含 NONE 空仓占位）；选具体板块时占位自然被过滤
+  const [boardFilter, setBoardFilter] = useState<BoardFilter>('all');
   // 弹窗记录从 App 的单一 nav 真源派生；selectedRecord 不再是本地 state。
 
   const filter: WinRateFilter = useMemo(() => {
@@ -133,8 +145,9 @@ function WinRateScreenInner({
       holdDaysBucket: holdBucket || undefined,
       priceSource: src,
       excludeAnomaly: true,
+      board: boardFilter === 'all' ? undefined : boardFilter,
     };
-  }, [selected, timeRange, holdBucket, src]);
+  }, [selected, timeRange, holdBucket, src, boardFilter]);
 
   const result = useMemo(() => computeWinRateStats(records, filter), [records, filter]);
   const filteredRecords = useMemo(() => filterWinRateRecords(records, filter), [records, filter]);
@@ -168,11 +181,12 @@ function WinRateScreenInner({
             : undefined,
         priceSource: src,
         excludeAnomaly: true,
+        board: boardFilter === 'all' ? undefined : boardFilter,
       }),
-    [records, selected, timeRange, src],
+    [records, selected, timeRange, src, boardFilter],
   );
 
-  // 收益曲线严格按 sellDate 与 timeRange 联动：这里只按战法/来源过滤，不按记录日过滤，
+  // 收益曲线严格按 sellDate 与 timeRange 联动：这里只按战法/来源/股票分类过滤，不按记录日过滤，
   // 日期窗口交给 computeEquitySeries 用 sellDate 判定（其余两张图仍用 chartRecords）。
   const equityRecords = useMemo(
     () =>
@@ -180,8 +194,9 @@ function WinRateScreenInner({
         strategyIds: selected,
         priceSource: src,
         excludeAnomaly: true,
+        board: boardFilter === 'all' ? undefined : boardFilter,
       }),
-    [records, selected, src],
+    [records, selected, src, boardFilter],
   );
 
   const toggleStrategy = (id: string) =>
@@ -318,6 +333,21 @@ function WinRateScreenInner({
                   onClick={() => setHoldBucket(b.label)}
                 >
                   {b.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="wr-fgroup">
+            <span className="wr-flabel">股票分类</span>
+            <div className="seg">
+              {BOARD_OPTIONS.map((o) => (
+                <button
+                  key={o.v}
+                  className={`seg-btn ${boardFilter === o.v ? 'on' : ''}`}
+                  onClick={() => setBoardFilter(o.v)}
+                >
+                  {o.l}
                 </button>
               ))}
             </div>

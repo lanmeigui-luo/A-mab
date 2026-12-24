@@ -29,6 +29,7 @@ import type {
   PriceSource,
 } from '../domain/winrate';
 import { isPlaceholderRecord } from '../domain/winrate';
+import { classifyBoard, type StockBoard } from './stock-board';
 
 export interface WinRateFilter {
   strategyId?: string;
@@ -44,6 +45,8 @@ export interface WinRateFilter {
   priceSource?: PriceSource | 'all';
   /** 持有周期分组（对应 HOLD_DAYS_BUCKETS.label）；提供则仅统计该桶记录。默认不限。 */
   holdDaysBucket?: string;
+  /** 股票板块分类（main/star/gem/bse）；提供则仅保留对应板块记录，占位 NONE 自然被过滤。默认不限。 */
+  board?: StockBoard;
 }
 
 export interface HoldDaysBucket {
@@ -143,6 +146,8 @@ export function filterWinRateRecords(
       const hd = r.trade.holdDays;
       if (hd == null || bucketOf(hd) !== filter.holdDaysBucket) return false;
     }
+    // 股票分类：指定板块时仅保留该板块记录；空仓占位（code='NONE'）classifyBoard→null，自然被过滤
+    if (filter.board && classifyBoard(r.code) !== filter.board) return false;
     return true;
   });
 }
