@@ -2831,7 +2831,8 @@ function runMarketFallbackAssertion() {
     check(page.includes('MARKET_STALE_TEXT'), '前端已显示「数据有延迟」');
     const srv = fs.readFileSync('server/index.mjs', 'utf8');
     check(srv.includes("sidecar('/market/spot')"), '后端已接入全市场快照备源');
-    check(srv.includes("staleMarketSnapshot('market-stats')"), '涨跌家数失败回退 stale');
+    check(srv.includes("staleMarketSnapshot('market-stats', MARKET_STATS_LABEL)"),
+      '涨跌家数失败回退 stale（覆盖为新口径标签）');
     check(srv.includes("staleMarketSnapshot('turnover')"), '成交额失败回退 stale');
   }
 }
@@ -3861,6 +3862,99 @@ function runLimitDownAssertion() {
     check(mjs.includes('if (isSTName(name)) return 5;') && mjs.includes('/^(920|4|8)/.test(c)') &&
       mjs.includes('return 20;') && mjs.includes('return 10;'), '后端 .mjs 与前端 TS 板块规则一致');
     check(mjs.includes('c <= -(limit - 0.5)'), '后端 .mjs 容差口径一致');
+  }
+}
+
+// ───────── 大盘总览口径标注 + 乐咕容灾（2026-12-25） ─────────
+function runMarketCaliberAssertion() {
+  section('大盘口径 MC1：三卡来源标签 / note 文案分工（口径范围 vs 行为细节）');
+  {
+    const srv = fs.readFileSync('server/index.mjs', 'utf8');
+    const mjs = fs.readFileSync('server/limit-down-stats.mjs', 'utf8');
+    const ts = fs.readFileSync('src/lib/limit-down-stats.ts', 'utf8');
+    const comp = fs.readFileSync('src/components/MarketOverview.tsx', 'utf8');
+    check(srv.includes("MARKET_STATS_LABEL = '乐咕·全市场（含北交/ST/新股）'"),
+      '涨跌家数卡：乐咕·全市场（含北交/ST/新股）');
+    check(srv.includes("sourceLabel: '东财沪深涨停池（不含北交/ST/新股）'"),
+      '市场情绪卡：东财沪深涨停池（不含北交/ST/新股）');
+    check(mjs.includes("POOL: '东财沪深跌停池（不含北交/ST/新股）'") &&
+      ts.includes("POOL: '东财沪深跌停池（不含北交/ST/新股）'"),
+      '跌停家数卡：东财沪深跌停池（不含北交/ST/新股），双实现同步');
+    check(comp.includes('含回封/炸板'), '情绪卡 note 注明「含回封/炸板」');
+    check(comp.includes('含开板回封'), '跌停卡 note 注明「含开板回封」');
+    check(comp.includes("stats.is_stale ? MARKET_STALE_TEXT"), '涨跌家数卡 stale 时仍隐藏数字显示数据有延迟');
+    // 文案分工：sourceLabel 不重复 note 的行为细节
+    check(!srv.includes("'东财沪深涨停池（不含北交/ST/新股）· 含回封/炸板'"), 'sourceLabel 与 note 不重复');
+  }
+
+  section('大盘口径 MC2：stale 路径 sourceLabel 覆盖 + 两层不互相覆盖');
+  {
+    const srv = fs.readFileSync('server/index.mjs', 'utf8');
+    check(srv.includes('if (data.available && !data.is_stale) rememberMarketSnapshot'),
+      'sidecar stale 不写 server last-good（避免两层互相覆盖）');
+    check(srv.includes("...(r.is_stale ? { is_stale: true, staleAgeMs: r.staleAgeMs ?? null } : {})"),
+      'sidecar stale 原样透传 is_stale/staleAgeMs');
+    check(srv.includes("staleMarketSnapshot('market-stats', MARKET_STATS_LABEL)"),
+      'server stale 回退强制覆盖 sourceLabel 为新文案（不沿用旧标签）');
+    check(srv.includes('...(sourceLabel ? { sourceLabel } : {})'),
+      'staleMarketSnapshot 支持可选 sourceLabel 覆盖');
+  }
+
+  section('大盘口径 MC3：乐咕 stale 不粘 TTL 缓存的行为测试（Python mock）');
+  {
+    const pyScript = `
+import importlib.util
+from unittest import mock
+spec = importlib.util.spec_from_file_location("sidecar_server", "sidecar/server.py")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+m._cache.clear(); m._last_good.clear()
+class DF:
+    def __init__(self, rows): self._rows = rows
+    def copy(self): return DF(self._rows)
+    @property
+    def columns(self): return list(self._rows[0].keys()) if self._rows else []
+    def __getitem__(self, c):
+        class S: dtype = "object"
+        return S()
+    def to_json(self, orient=None, force_ascii=False):
+        import json as _j
+        return _j.dumps(self._rows, ensure_ascii=force_ascii)
+def legu_df():
+    return DF([{"item":"上涨","value":1000},{"item":"下跌","value":300},{"item":"涨停","value":30},{"item":"跌停","value":72}])
+# 场景1：成功 → 非 stale，写 last-good
+with mock.patch.object(m.ak, "stock_market_activity_legu", return_value=legu_df()):
+    r1 = m.cached("market:stats", 10, m.market_stats)
+assert r1.get("ok") and not r1.get("is_stale") and r1.get("limitUp") == 30, "场景1失败: " + str(r1)
+assert "market:stats" in m._cache and m.last_good("market:stats"), "成功应写 TTL 与 last-good"
+# 场景2：乐咕全失败 → 回退 last-good 标 is_stale，且不写 TTL 缓存
+m._cache.clear()
+with mock.patch.object(m.ak, "stock_market_activity_legu", side_effect=ValueError("No tables found")):
+    r2 = m.cached("market:stats", 10, m.market_stats)
+assert r2.get("ok") and r2.get("is_stale") and r2.get("limitUp") == 30, "场景2失败: " + str(r2)
+assert "market:stats" not in m._cache, "stale 结果不应进 TTL 缓存（下次立即重算）"
+# 场景3：上游恢复 → 立即重算非 stale
+with mock.patch.object(m.ak, "stock_market_activity_legu", return_value=legu_df()):
+    r3 = m.cached("market:stats", 10, m.market_stats)
+assert r3.get("ok") and not r3.get("is_stale"), "场景3失败: " + str(r3)
+assert "market:stats" in m._cache, "恢复后应重新写入 TTL 缓存"
+# 场景4：从未成功过 + 全失败 → ok:false，不写缓存
+m._cache.clear(); m._last_good.clear()
+with mock.patch.object(m.ak, "stock_market_activity_legu", side_effect=ValueError("No tables found")):
+    r4 = m.cached("market:stats", 10, m.market_stats)
+assert r4.get("ok") is False and "market:stats" not in m._cache, "场景4失败: " + str(r4)
+print("MARKET_CALIBER_OK")
+`;
+    const PY = 'C:/Users/tony/.workbuddy/binaries/python/envs/default/Scripts/python.exe';
+    try {
+      const out = execFileSync(PY, ['-c', pyScript], {
+        encoding: 'utf8', cwd: process.cwd(), maxBuffer: 4 * 1024 * 1024, timeout: 60000,
+      });
+      check(out.includes('MARKET_CALIBER_OK'), '四场景行为测试通过（成功/stale回退不粘缓存/恢复重算/纯失败）');
+    } catch (e: any) {
+      const msg = (e?.stdout || '') + (e?.stderr || '') + String(e?.message || '');
+      check(false, '乐咕容灾行为测试失败：' + msg.slice(0, 300));
+    }
   }
 }
 
@@ -6018,6 +6112,7 @@ async function main() {
   runTradeTableSortAssertion();
   runVisibleColumnsAssertion();
   runLimitDownAssertion();
+  runMarketCaliberAssertion();
   runBoardResilienceAssertion();
   runBackfillTimingAssertion();
   runBackfillReplaceAssertion();

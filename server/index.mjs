@@ -175,15 +175,18 @@ async function withCache(key, ttlMs, producer) {
 }
 
 // 大盘关键指标 stale 快照：拉取失败时回退上次成功数据并标 is_stale（2026-11-19）
+// 【2026-12-25】sourceLabel 口径文案统一由当前常量给出，stale 回退不沿用旧快照里的旧标签。
+const MARKET_STATS_LABEL = '乐咕·全市场（含北交/ST/新股）';
 const marketStaleStore = new Map();
 function rememberMarketSnapshot(key, data) {
   if (data && data.available) marketStaleStore.set(key, { data, at: Date.now() });
 }
-function staleMarketSnapshot(key) {
+function staleMarketSnapshot(key, sourceLabel = null) {
   const hit = marketStaleStore.get(key);
   if (!hit) return null;
   return {
     ...hit.data,
+    ...(sourceLabel ? { sourceLabel } : {}),
     available: true,
     is_stale: true,
     staleAgeMs: Date.now() - hit.at,
@@ -1035,7 +1038,10 @@ async function marketTurnover() {
               available: true,
               up: r.up, down: r.down, flat: r.flat ?? null,
               limitUp: r.limitUp ?? null, limitDown: r.limitDown ?? null, suspension: r.suspension ?? null,
-              source: 'akshare', sourceLabel: 'AkShare（乐咕市场活跃度）',
+              source: 'akshare', sourceLabel: MARKET_STATS_LABEL,
+              // 【2026-12-25】sidecar last-good 回退（ok:true + is_stale）原样透传，
+              // 不覆盖 server 的 last-good；server 失败时才由 staleMarketSnapshot 兜底。
+              ...(r.is_stale ? { is_stale: true, staleAgeMs: r.staleAgeMs ?? null } : {}),
               reason: null, fetchedAt: r.fetchedAt ?? new Date().toISOString(),
             };
           }
@@ -1064,8 +1070,9 @@ async function marketTurnover() {
         } catch { /* 落不可用 */ }
         return unavailable;
       });
-      if (data.available) rememberMarketSnapshot('market-stats', data);
-      return json(res, 200, data.available ? data : (staleMarketSnapshot('market-stats') ?? data));
+      // sidecar 已标 is_stale 时不写 server last-good（避免两层互相覆盖/双重标记）
+      if (data.available && !data.is_stale) rememberMarketSnapshot('market-stats', data);
+      return json(res, 200, data.available ? data : (staleMarketSnapshot('market-stats', MARKET_STATS_LABEL) ?? data));
     }
 
     // 市场情绪：涨停池（涨停家数 / 连板高度 / 炸板率）+ 跌停家数（主源跌停池 → 全市场快照降级 → stale 缓存）
@@ -1117,7 +1124,7 @@ async function marketTurnover() {
         limitDownStaleAgeMs,
         // 晋级率与「昨日涨停今日表现」：昨日涨停池 + 今日行情真算（需求第五章情绪指标）
         ...(await emotionExtras(data)),
-        sourceLabel: 'AkShare（东财涨停池）',
+        sourceLabel: '东财沪深涨停池（不含北交/ST/新股）',
         elapsedMs: data.elapsedMs ?? null,
         fetchedAt: data.fetchedAt ?? new Date().toISOString(),
         cached: data.cached,

@@ -400,27 +400,48 @@ def board_cons(sector):
 
 
 def market_stats():
-    """全市场涨跌家数（乐咕）"""
+    """
+    全市场涨跌家数（乐咕）：3 次重试（间隔 0.8s）→ last-good 回退标 is_stale。
+    【2026-12-25】与板块 /board/list 同款容灾：
+    - stale 结果带 is_stale=True，cached() 不写 TTL 缓存（上游恢复后下次请求立即重算）；
+    - 成功时写 remember_good，供后续失败周期回退；
+    - 删除 raw（旧字段，前端不消费，避免 stale 快照冗长）。
+    """
     t0 = time.time()
-    try:
-        df = ak.stock_market_activity_legu()
-        m = {}
-        for r in df_records(df):
-            try:
-                m[str(r.get("item"))] = float(r.get("value"))
-            except (TypeError, ValueError):
-                pass
+    errors = []
+    for attempt in range(3):
+        try:
+            df = ak.stock_market_activity_legu()
+            m = {}
+            for r in df_records(df):
+                try:
+                    m[str(r.get("item"))] = float(r.get("value"))
+                except (TypeError, ValueError):
+                    pass
+            payload = {
+                "up": m.get("上涨"),
+                "down": m.get("下跌"),
+                "flat": m.get("平盘"),
+                "limitUp": m.get("涨停"),
+                "limitDown": m.get("跌停"),
+                "suspension": m.get("停牌"),
+            }
+            remember_good("market:stats", {"ok": True}, payload)
+            return ok(payload, t0)
+        except Exception as e:
+            errors.append(f"第{attempt+1}次：{type(e).__name__}: {str(e)[:100]}")
+        if attempt < 2:
+            time.sleep(0.8)
+    good = last_good("market:stats")
+    saved = good.get("data", {}) if good and isinstance(good.get("data"), dict) else None
+    if saved and saved.get("up") is not None:
         return ok({
-            "up": m.get("上涨"),
-            "down": m.get("下跌"),
-            "flat": m.get("平盘"),
-            "limitUp": m.get("涨停"),
-            "limitDown": m.get("跌停"),
-            "suspension": m.get("停牌"),
-            "raw": m,
+            **saved,
+            "is_stale": True,
+            "staleAgeMs": int((time.time() - good["at"]) * 1000),
+            "degradedReason": "；".join(errors)[:300],
         }, t0)
-    except Exception as e:
-        return fail(f"涨跌家数失败：{type(e).__name__}: {str(e)[:180]}", t0)
+    return fail("涨跌家数失败：" + "；".join(errors)[:180], t0)
 
 
 def _limit_down_count():

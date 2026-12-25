@@ -209,7 +209,7 @@ export function MarketOverview({ resp, error, stats, sentiment, turnover, onOpen
               <div className="metric-value">{sentiment.limitUpCount ?? DASH} 家涨停</div>
               <div className="metric-note">
                 最高 {sentiment.maxBoard ?? DASH} 板 · 炸板 {sentiment.brokenCount ?? DASH} 次 · 炸板率{' '}
-                {sentiment.brokenRate != null ? sentiment.brokenRate + '%' : DASH}
+                {sentiment.brokenRate != null ? sentiment.brokenRate + '%' : DASH} · 含回封/炸板
               </div>
             </>
           ) : (
@@ -221,7 +221,7 @@ export function MarketOverview({ resp, error, stats, sentiment, turnover, onOpen
         </div>
 
         {/* 【2026-12-18】跌停家数（替换原重复占位成交额卡）：主源东财跌停池 → 全市场快照统计 → stale 缓存。
-            明细不编造：跌停池未给「封死/炸板」细分，只显示数字 + 来源标签，不借用涨停池的炸板数据。 */}
+            文案分工：sourceLabel 写口径范围，note 写行为细节（含开板回封），不重复、不编造封死/炸板细分。 */}
         <div className="metric">
           <div className="metric-label">
             跌停家数
@@ -237,7 +237,9 @@ export function MarketOverview({ resp, error, stats, sentiment, turnover, onOpen
                   ? `数据有延迟（缓存快照${sentiment.limitDownStaleAgeMs != null
                       ? ` · ${Math.round(sentiment.limitDownStaleAgeMs / 60000)} 分钟前`
                       : ''}）`
-                  : (sentiment.limitDownSource ?? '东财跌停池')}
+                  : sentiment.limitDownSource?.includes('快照统计')
+                    ? '全市场快照按板块涨跌幅统计'
+                    : '含开板回封'}
               </div>
             </>
           ) : (

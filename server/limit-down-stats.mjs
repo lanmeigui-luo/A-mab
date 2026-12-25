@@ -8,7 +8,7 @@
  */
 
 export const LIMIT_DOWN_SOURCE = {
-  POOL: 'AkShare（东财跌停池）',
+  POOL: '东财沪深跌停池（不含北交/ST/新股）',
   SPOT: '全市场快照统计（跌停）',
   STALE: '缓存快照',
 };
