@@ -55,7 +55,10 @@ import * as path from 'path';
 import { pathToFileURL } from 'url';
 import { matchesToolbarFilters, filterByToolbar } from '../src/lib/record-filters';
 import { intradayVolumeColor, setColorBlindMode } from '../src/lib/market-colors';
-import { friendlyMarketError, countBreadth, canUseStale, MARKET_FETCH_FAILED_TEXT } from '../src/lib/market-fallback';
+import {
+  friendlyMarketError, countBreadth, canUseStale, isMarketMaintenance,
+  MARKET_FETCH_FAILED_TEXT, MARKET_MAINTENANCE_TEXT,
+} from '../src/lib/market-fallback';
 import { resolvePrevClose, resolveTodayPrevClose, prevTradingDateGuess, calcPrevChange, isUsablePrevClose, firstValidPrice } from '../src/lib/prev-close';
 import { isPlanTradable, isSameDayClose } from '../src/lib/trade-plan-validity';
 import { describeBuyRange } from '../src/lib/buy-range-label';
@@ -4330,6 +4333,103 @@ function runIndexMarkerAssertion() {
   }
 }
 
+// ───────── 数据源兜底修复 P0/P1/P3（2026-12-28） ─────────
+function runDataSourceResilienceAssertion() {
+  section('数据源 DS1：P0 新浪全市场接口名兼容 + /market/spot ≥100 行（Python mock）');
+  {
+    const pyScript = `
+import importlib.util, os, time, json
+from unittest import mock
+spec = importlib.util.spec_from_file_location("sidecar_server", "sidecar/server.py")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+m._cache.clear(); m._last_good.clear()
+TEST_FILE = "data/__last_good_acceptance.json"
+m.LAST_GOOD_FILE = TEST_FILE
+if os.path.exists(TEST_FILE): os.remove(TEST_FILE)
+class DF:
+    def __init__(self, rows): self._rows = rows
+    def copy(self): return DF(self._rows)
+    @property
+    def columns(self): return list(self._rows[0].keys()) if self._rows else []
+    def __getitem__(self, c):
+        class S: dtype = "object"
+        return S()
+    def to_json(self, orient=None, force_ascii=False):
+        import json as _j
+        return _j.dumps(self._rows, ensure_ascii=force_ascii)
+def spot_rows(n=120):
+    return [{"代码": str(600000 + i).zfill(6), "名称": "股" + str(i), "最新价": 10 + i * 0.01,
+             "昨收": 10, "涨跌幅": 0.5, "成交额": 1000000} for i in range(n)]
+# 场景1：东财限流，新浪新名 stock_zh_a_spot_sina 成功 → ≥100 行
+with mock.patch.object(m.ak, "stock_zh_a_spot_em", side_effect=RuntimeError("Push2RateLimitError")), \\
+     mock.patch.object(m.ak, "stock_zh_a_spot_sina", return_value=DF(spot_rows())):
+    r = m.market_spot()
+assert r.get("ok") and len(r.get("rows") or []) >= 100 and r.get("channel") == "sina", "场景1失败: " + str(r)[:200]
+# 场景2：仅旧名 stock_zh_a_spot 存在时也能兼容回退
+with mock.patch.object(m.ak, "stock_zh_a_spot_em", side_effect=RuntimeError("Push2RateLimitError")), \\
+     mock.patch.object(m.ak, "stock_zh_a_spot_sina", None, create=True), \\
+     mock.patch.object(m.ak, "stock_zh_a_spot_all", None, create=True), \\
+     mock.patch.object(m.ak, "stock_zh_a_spot", return_value=DF(spot_rows()), create=True):
+    r2 = m.market_spot()
+assert r2.get("ok") and len(r2.get("rows") or []) >= 100, "场景2失败: " + str(r2)[:200]
+# 场景3：last-good 原子写盘 + 模拟重启后仍能回退
+m._cache.clear(); m._last_good.clear()
+m.remember_good("board:list:industry", {"ok": True}, {"rows": [{"label": "hy01", "name": "农业"}]})
+assert os.path.exists(TEST_FILE), "last-good 未写盘"
+m._last_good.clear()  # 模拟进程重启
+m._load_last_good()
+with mock.patch.object(m.ak, "stock_sector_spot", side_effect=ValueError("Expecting value")):
+    r3 = m.board_list("industry")
+assert r3.get("ok") and r3.get("is_stale") and r3.get("source") == "last-good", "场景3失败: " + str(r3)[:200]
+# 场景4：24h TTL 过期失效（磁盘 at 改为 25h 前，重启加载后应丢弃）
+saved = json.load(open(TEST_FILE, encoding="utf8"))
+saved["board:list:industry"]["at"] = time.time() - 25 * 3600
+json.dump(saved, open(TEST_FILE, "w", encoding="utf8"), ensure_ascii=False)
+m._last_good.clear(); m._load_last_good()
+assert m.last_good("board:list:industry") is None, "TTL 过期未失效"
+# 场景5：写盘失败不阻塞主流程
+m.LAST_GOOD_FILE = "Z:/nonexistent_dir/__cannot_write.json"
+m.remember_good("k", {"ok": True}, {"v": 1})
+if os.path.exists(TEST_FILE): os.remove(TEST_FILE)
+print("DATASOURCE_RESILIENCE_OK")
+`;
+    const PY = 'C:/Users/tony/.workbuddy/binaries/python/envs/default/Scripts/python.exe';
+    try {
+      const out = execFileSync(PY, ['-c', pyScript], {
+        encoding: 'utf8', cwd: process.cwd(), maxBuffer: 4 * 1024 * 1024, timeout: 60000,
+      });
+      check(out.includes('DATASOURCE_RESILIENCE_OK'),
+        '五场景通过（新名/旧名兼容、≥100行、重启回退、TTL过期、写盘失败不阻塞）');
+    } catch (e: any) {
+      const msg = (e?.stdout || '') + (e?.stderr || '') + String(e?.message || '');
+      check(false, '数据源容灾行为测试失败：' + msg.slice(0, 300));
+    }
+  }
+
+  section('数据源 DS2：P3 维护中文案 + degradedReason 明细 + 静态接线');
+  {
+    check(isMarketMaintenance({ available: false, source: 'none' }) === true, '三源全挂 → 维护中');
+    check(isMarketMaintenance({ available: false, source: 'none', is_stale: true }) === false,
+      'stale 回退不算维护中');
+    check(isMarketMaintenance({ available: true, source: 'akshare' }) === false, '正常不算维护中');
+    check(isMarketMaintenance(null) === false, 'null 不算维护中');
+    check(MARKET_MAINTENANCE_TEXT === '数据源维护中（乐咕/东财/新浪均不可用）', '维护中文案准确');
+    const comp = fs.readFileSync('src/components/MarketOverview.tsx', 'utf8');
+    check(comp.includes('isMarketMaintenance(stats) ? MARKET_MAINTENANCE_TEXT : MARKET_FETCH_FAILED_TEXT'),
+      '涨跌家数卡三源全挂时显示维护中文案');
+    check(comp.includes('stats?.degradedReason'), '保留 degradedReason 明细');
+    const srv = fs.readFileSync('server/index.mjs', 'utf8');
+    check(srv.includes('degradedReason: degradedParts.join'), '后端透出各源失败明细');
+    const side = fs.readFileSync('sidecar/server.py', 'utf8');
+    check(side.includes('stock_zh_a_spot_sina') && side.includes('for candidate in') &&
+      side.includes('getattr(ak, candidate, None)'), 'P0 用 getattr 兼容新旧接口名');
+    check(side.includes('LAST_GOOD_FILE') && side.includes('os.replace(tmp, LAST_GOOD_FILE)') &&
+      side.includes('LAST_GOOD_TTL = 24 * 3600') && side.includes('_load_last_good()'),
+      'P1 原子写盘持久化 + 24h TTL + 启动加载');
+  }
+}
+
 // ───────── 2026-12-13 C5/C8 并发与熔断消费 ─────────
 function runConcurrencyGuardAssertion() {
   section('并发 C5：sweep 互斥锁（静态接线 + 锁语义模拟）');
@@ -6209,6 +6309,7 @@ async function main() {
   runBackfillReplaceAssertion();
   runStockBoardAssertion();
   runIndexMarkerAssertion();
+  runDataSourceResilienceAssertion();
   runThreeRealismFixesAssertion();
   runCapabilityMatrixAssertion();
   runWatchAddedPriceAssertion();

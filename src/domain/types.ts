@@ -105,6 +105,8 @@ export interface MarketStats {
   is_stale?: boolean;
   staleAgeMs?: number;
   reason?: string | null;
+  /** 三源全挂时保留各源失败明细，供前端「数据源维护中」展示 */
+  degradedReason?: string | null;
   up: number | null;
   down: number | null;
   flat: number | null;

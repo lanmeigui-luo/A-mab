@@ -7,6 +7,17 @@
 
 export const MARKET_FETCH_FAILED_TEXT = '获取失败（数据源波动），5秒后重试';
 export const MARKET_STALE_TEXT = '数据有延迟，正在重试…';
+/** 【2026-12-28】乐咕/东财/新浪三源全挂且无 last-good 时的明确维护提示 */
+export const MARKET_MAINTENANCE_TEXT = '数据源维护中（乐咕/东财/新浪均不可用）';
+
+/** 三源全挂（available=false 且无 stale 回退）→ 显示「数据源维护中」而非笼统「获取失败」 */
+export function isMarketMaintenance(stats: {
+  available?: boolean;
+  is_stale?: boolean;
+  source?: string;
+} | null | undefined): boolean {
+  return !!stats && stats.available === false && !stats.is_stale && stats.source === 'none';
+}
 
 /** 把底层报错转成用户可理解的提示，绝不泄漏 ValueError / 网页解析细节 */
 export function friendlyMarketError(reason: string | null | undefined): string {

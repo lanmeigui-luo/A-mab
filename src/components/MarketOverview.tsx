@@ -7,7 +7,10 @@ import {
   type TurnoverStats,
 } from '@/domain/types';
 import { changeColor, formatChange, formatPct } from '@/lib/market-colors';
-import { friendlyMarketError, MARKET_FETCH_FAILED_TEXT, MARKET_STALE_TEXT } from '@/lib/market-fallback';
+import {
+  friendlyMarketError, isMarketMaintenance, MARKET_FETCH_FAILED_TEXT,
+  MARKET_MAINTENANCE_TEXT, MARKET_STALE_TEXT,
+} from '@/lib/market-fallback';
 import { DASH, fmtIndex, fmtUpdatedAt } from '@/lib/format';
 
 interface Props {
@@ -193,8 +196,14 @@ export function MarketOverview({ resp, error, stats, sentiment, turnover, onOpen
             </>
           ) : (
             <>
-              <div className="metric-value muted">{MARKET_FETCH_FAILED_TEXT}</div>
-              <div className="metric-note">{friendlyMarketError(stats?.reason)}</div>
+              <div className="metric-value muted">
+                {isMarketMaintenance(stats) ? MARKET_MAINTENANCE_TEXT : MARKET_FETCH_FAILED_TEXT}
+              </div>
+              <div className="metric-note" title={stats?.degradedReason ?? undefined}>
+                {stats?.degradedReason
+                  ? stats.degradedReason
+                  : friendlyMarketError(stats?.reason)}
+              </div>
             </>
           )}
         </div>

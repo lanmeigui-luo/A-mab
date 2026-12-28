@@ -90,7 +90,12 @@ _cache_lock = threading.Lock()
 # 【2026-12-18】最近一次成功快照（独立 _last_good）：主源全部失败时回退，避免页面空白。
 # 与 _cache 分离的原因：_cache 现在只缓存成功结果（失败不缓存，防故障连续放大 30s），
 # 而 last-good 需要跨失败周期长期保留，直到下一次真正成功才覆盖。
+# 【2026-12-28】持久化到磁盘（data/sidecar_last_good.json）：sidecar 重启不再清空 last-good，
+# 避免「重启后 stale 空窗」；24h TTL 防陈旧数据永久残留；写盘失败不阻塞主流程。
 _last_good = {}
+LAST_GOOD_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "sidecar_last_good.json")
+LAST_GOOD_TTL = 24 * 3600
 # 【2026-12-22】东财 push2 限流退避：命中 Push2RateLimitError 后 N 秒内不再尝试东财，
 # 避免「等待期间重复调用会延长限流」。线程内标志即可（sidecar 单线程 handler）。
 _em_push2_blocked_until = 0.0
@@ -124,18 +129,56 @@ def cached(key, ttl, producer):
     return {**data, "cached": False}
 
 
+def _load_last_good():
+    """启动时从磁盘加载 last-good，过滤超过 24h TTL 的条目；读盘失败静默降级为空内存缓存"""
+    try:
+        with open(LAST_GOOD_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if isinstance(saved, dict):
+            now = time.time()
+            with _cache_lock:
+                for k, v in saved.items():
+                    if isinstance(v, dict) and isinstance(v.get("at"), (int, float)) \
+                            and now - v["at"] < LAST_GOOD_TTL and isinstance(v.get("data"), dict):
+                        _last_good[k] = v
+    except Exception:
+        pass  # 文件不存在/损坏 → 从空内存缓存起步，不阻塞启动
+
+
+def _persist_last_good_locked():
+    """持 _cache_lock 时原子写盘（tmp + os.replace）；失败不阻塞主流程"""
+    try:
+        os.makedirs(os.path.dirname(LAST_GOOD_FILE), exist_ok=True)
+        tmp = LAST_GOOD_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_last_good, f, ensure_ascii=False)
+        os.replace(tmp, LAST_GOOD_FILE)
+    except Exception:
+        pass  # 写盘失败仅影响跨重启持久化，不影响当前进程回退
+
+
 def last_good(key):
-    """取最近一次成功快照（供主源全部失败时回退），返回 None 表示从未成功过"""
+    """取最近一次成功快照（24h TTL 内）；过期或无记录返回 None"""
     with _cache_lock:
         hit = _last_good.get(key)
-    return hit
+        if not hit:
+            return None
+        if time.time() - hit.get("at", 0) >= LAST_GOOD_TTL:
+            _last_good.pop(key, None)
+            _persist_last_good_locked()
+            return None
+        return hit
 
 
 def remember_good(key, data, payload):
-    """业务层在成功取到数据时调用：把清洗后的 payload 存为 last-good（不含 ok/envelope）"""
+    """业务层在成功取到数据时调用：把清洗后的 payload 存为 last-good 并原子写盘"""
     if data and data.get("ok"):
         with _cache_lock:
             _last_good[key] = {"at": time.time(), "data": payload}
+            _persist_last_good_locked()
+
+
+_load_last_good()
 
 
 def ok(payload, t0):
@@ -675,8 +718,17 @@ def market_spot():
         }, t0)
 
     # 东财不可用 → 新浪全市场（仍是全量扫描，不做 TopN 截断）
+    # 【2026-12-28】AkShare 1.20.81 已移除 stock_zh_a_spot，真实新名为 stock_zh_a_spot_sina；
+    # 弃用文案里提到的 stock_zh_a_spot_all 在该版本并不存在。用 getattr 兼容回退，新旧名都试。
     try:
-        recs = df_records(ak.stock_zh_a_spot())
+        sina_fn = None
+        for candidate in ("stock_zh_a_spot_sina", "stock_zh_a_spot_all", "stock_zh_a_spot"):
+            sina_fn = getattr(ak, candidate, None)
+            if callable(sina_fn):
+                break
+        if sina_fn is None:
+            raise AttributeError("AkShare 无可用新浪全市场快照接口")
+        recs = df_records(sina_fn())
     except Exception as e:
         return fail(
             f"全市场快照双通道均失败（东财: {em_error}；新浪: {type(e).__name__}: {str(e)[:120]}）", t0)

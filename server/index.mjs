@@ -1022,17 +1022,23 @@ async function marketTurnover() {
     // 涨跌家数：走 AkShare sidecar（乐咕市场活跃度）
     if (p === '/api/market-stats') {
       const data = await withCache('market-stats', 10000, async () => {
-        const unavailable = {
+        const degradedParts = [];
+        const unavailable = () => ({
           available: false,
           up: null, down: null, flat: null,
           limitUp: null, limitDown: null, suspension: null,
           source: 'none', sourceLabel: '—',
           reason: '获取失败（数据源波动），5秒后重试',
+          // 【2026-12-28】三源全挂时保留明细，前端显示「数据源维护中」并给出可核对原因
+          degradedReason: degradedParts.join('；').slice(0, 400) || null,
           fetchedAt: new Date().toISOString(),
-        };
+        });
         // L1 原主源：乐咕市场活跃度（AkShare 表格解析，网页结构变动会抛 No tables found）
         try {
           const r = await sidecar('/market/stats');
+          if (!r?.ok || r.up == null || r.down == null) {
+            degradedParts.push('乐咕: ' + String(r?.reason ?? '无数据').slice(0, 120));
+          }
           if (r?.ok && r.up != null && r.down != null) {
             return {
               available: true,
@@ -1045,10 +1051,15 @@ async function marketTurnover() {
               reason: null, fetchedAt: r.fetchedAt ?? new Date().toISOString(),
             };
           }
-        } catch { /* 落 L2 */ }
+        } catch (e) {
+          degradedParts.push('乐咕: ' + String(e?.message ?? e).slice(0, 120));
+        }
         // L2 备源：全市场行情快照（AkShare 东财 → 新浪，全市场约 5578 只，绝不 TopN 截断）
         try {
           const snap = await sidecar('/market/spot');
+          if (!snap?.ok || !Array.isArray(snap.rows) || snap.rows.length < 100) {
+            degradedParts.push('全市场快照: ' + String(snap?.reason ?? '无数据').slice(0, 120));
+          }
           if (snap?.ok && Array.isArray(snap.rows) && snap.rows.length >= 100) {
             let up = 0, down = 0, flat = 0;
             for (const row of snap.rows) {
@@ -1067,8 +1078,10 @@ async function marketTurnover() {
               };
             }
           }
-        } catch { /* 落不可用 */ }
-        return unavailable;
+        } catch (e) {
+          degradedParts.push('全市场快照: ' + String(e?.message ?? e).slice(0, 120));
+        }
+        return unavailable();
       });
       // sidecar 已标 is_stale 时不写 server last-good（避免两层互相覆盖/双重标记）
       if (data.available && !data.is_stale) rememberMarketSnapshot('market-stats', data);
