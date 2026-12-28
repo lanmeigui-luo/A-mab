@@ -101,7 +101,7 @@ export function StockDetail({ fullCode, name, quote, resp, watchList, onToast, n
   };
 
   // 单股评估：命中战法 + 评分 + 买卖计划（与选股结果同一套规则）
-  const ev = usePolling<EvalResponse>(() => marketApi.eval(fullCode), 60000, [fullCode]);
+  const ev = usePolling<EvalResponse>(() => marketApi.eval(fullCode), 60000, [fullCode], true, CLEAR_ON_SWITCH);
   const tradePlan = ev.data?.tradePlan ?? null;
   const signals = ev.data?.strategies ?? [];
   // 可画线计划：历史记录优先（从交易明细进来），否则用实时评估的 plan

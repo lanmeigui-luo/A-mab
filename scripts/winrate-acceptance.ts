@@ -6060,6 +6060,37 @@ function runNavAssertion() {
     check(headCss.includes('min-width: 4em'), 'h2 保底4em');
     check(css.includes('.dh-w1 .watch-label') && css.includes('.dh-w3.drawer-head { gap: 8px; }'), '星标提前隐藏+w3 gap8');
   }
+
+  section('翻页导航 N3：战法选股入口接入（strategy-screen）');
+  {
+    const ctx = fs.readFileSync('src/domain/nav-context.ts', 'utf8');
+    check(ctx.includes("'strategy-screen'"), "NavSource 含 'strategy-screen'");
+    const nvs = buildNavContext('strategy-screen', [
+      { id: 'sz300130', fullCode: 'sz300130', name: '新国都' },
+      { id: 'sh600519', fullCode: 'sh600519', name: '贵州茅台' },
+    ], { id: 'sh600519', fullCode: 'sh600519', name: '贵州茅台' }, 'self');
+    check(!!nvs && nvs.source === 'strategy-screen' && nvs.index === 1 && nvs.owner === 'self',
+      'strategy-screen nav 构造正确（owner=self → StockDetail 显示右侧竖排箭头）');
+    check(canPrev(nvs) && !canNext(nvs) && stepNav(nvs!, -1)?.index === 0,
+      '上箭头可用、末条下箭头置灰、翻页索引正确');
+
+    const s = fs.readFileSync('src/components/StrategyScreen.tsx', 'utf8');
+    check(s.includes('buildNavContext, type NavContext'), 'StrategyScreen 引入 buildNavContext');
+    check(s.includes('onAnalyze: (fullCode: string, name: string, nextNav?: NavContext | null) => void'),
+      'Props onAnalyze 扩第 3 参 nextNav');
+    const call = s.slice(s.indexOf("buildNavContext('strategy-screen'"), s.indexOf("buildNavContext('strategy-screen'") + 300);
+    check(call.includes('filtered.map(') && !call.includes('rows.map('),
+      '导航基于 filtered（当前展示列表，含 boardFilter），不是未筛选全量 rows');
+    check(call.includes("'self'"), 'owner=self（非弹窗，StockDetail 显示箭头）');
+    const app = fs.readFileSync('src/App.tsx', 'utf8');
+    check(app.includes('onAnalyze={(fullCode: string, name: string, nextNav?: NavContext | null) => openDetail(fullCode, name, nextNav)}'),
+      'App onAnalyze 已透传第 3 参（无需改 App）');
+    const detail = fs.readFileSync('src/components/StockDetail.tsx', 'utf8');
+    const evLine = detail.slice(detail.indexOf('const ev = usePolling'), detail.indexOf('const ev = usePolling') + 140);
+    check(evLine.includes('CLEAR_ON_SWITCH'), 'ev 补 CLEAR_ON_SWITCH（切票清空旧战法信号/计划）');
+    check(detail.includes("nav && nav.owner === 'self'") && detail.includes('panel-nav-layer'),
+      '复用 StockDetail 现有右侧竖排箭头，未改箭头位置/样式');
+  }
 }
 // ───────── 入口 ─────────
 async function main() {

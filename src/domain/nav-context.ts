@@ -1,5 +1,5 @@
 // nav-context.ts —— 翻页导航上下文（纯函数，可离线验收）
-export type NavSource = 'trade-table' | 'watchlist' | 'board-cons';
+export type NavSource = 'trade-table' | 'watchlist' | 'board-cons' | 'strategy-screen';
 export type NavOwner = 'trade-modal' | 'self';
 
 export interface NavItem {

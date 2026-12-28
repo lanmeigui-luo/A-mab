@@ -13,6 +13,7 @@ import { changeColor, formatPct } from '@/lib/market-colors';
 import { DASH, fmtNum } from '@/lib/format';
 import { useWinRateStore } from '@/hooks/useWinRateStore';
 import { computeWinRateStats } from '@/lib/winrate-stats';
+import { buildNavContext, type NavContext } from '@/domain/nav-context';
 
 interface Props {
   strategies: StrategyDef[];
@@ -35,8 +36,8 @@ interface Props {
   params: Record<string, Record<string, number>>;
   onParamChange: (strategyId: string, key: string, value: number) => void;
   onResetParams: (strategyId: string) => void;
-  /** 打开个股详情（K线 / 深度分析） */
-  onAnalyze: (fullCode: string, name: string) => void;
+  /** 打开个股详情（K线 / 深度分析）；第 3 参为翻页导航上下文（当前展示列表快照） */
+  onAnalyze: (fullCode: string, name: string, nextNav?: NavContext | null) => void;
 }
 
 /** 战法分组展示顺序 */
@@ -633,7 +634,14 @@ export function StrategyScreen({
                             {tp?.profitLossRatio != null ? tp.profitLossRatio.toFixed(2) : DASH}
                           </td>
                           <td>
-                            <button className="link" onClick={() => onAnalyze(h.fullCode, h.name)}>分析</button>
+                            <button
+                              className="link"
+                              onClick={() => onAnalyze(h.fullCode, h.name, buildNavContext('strategy-screen',
+                                filtered.map((x) => ({ id: x.fullCode, fullCode: x.fullCode, name: x.name })),
+                                { id: h.fullCode, fullCode: h.fullCode, name: h.name }, 'self'))}
+                            >
+                              分析
+                            </button>
                             <button className="link" onClick={() => setExpanded(open ? null : h.code)}>
                               {open ? '收起' : '明细'}
                             </button>
