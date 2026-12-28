@@ -360,8 +360,12 @@ export function KlineChart({ rows, precomputedMa = null, intraday: intradayProp,
       if (p != null) { hi = Math.max(hi, p); lo = Math.min(lo, p); }
     }
     // 【交易标记】实际买卖价纳入纵轴范围，确保 B/S 标记不会画到画布外
+    // 【2026-12-28 防呆】标记价与当前 K 线区间偏离超 50% 时不纳入，避免跨市场误匹配
+    // （如平安银行 12.28 元标到上证指数 3455~3685 上）把纵轴拉坏压成细线。
     for (const p of [tradeMarkers?.buyPrice, tradeMarkers?.sellPrice]) {
-      if (p != null && Number.isFinite(p) && p > 0) { hi = Math.max(hi, p); lo = Math.min(lo, p); }
+      if (p != null && Number.isFinite(p) && p > 0 && p >= lo * 0.5 && p <= hi * 1.5) {
+        hi = Math.max(hi, p); lo = Math.min(lo, p);
+      }
     }
     const pad = (hi - lo) * 0.06 || hi * 0.01 || 1;
     hi += pad;

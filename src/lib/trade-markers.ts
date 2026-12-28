@@ -3,7 +3,23 @@
  *
  * 2026-12-07：从交易明细点开个股 K 线，除战法线外还要在真实买卖日 K 线上标出 B/S。
  * 本模块只做「日期 → K线索引」匹配与边界处理，不碰 React / SVG / DOM。
+ *
+ * 【2026-12-28】跨市场误匹配修复：旧实现把 fullCode 剥掉 sh/sz/bj 前缀后只按 6 位 code 匹配，
+ * 导致上证指数 sh000001 撞上平安银行 sz000001（同为 000001），把平安银行买卖点画到指数 K 线并
+ * 拉坏纵轴。现改为记录侧 toFullCode(r.code) 归一化后与传入 fullCode 严格比对（含交易所前缀），
+ * 纯 6 位调用也按 toFullCode 归一化，绝不跨市场匹配。
  */
+
+import { toFullCode } from './full-code';
+
+/** 归一化到带交易所前缀的 fullCode；非法返回 null */
+function normalizeFullCode(code: string | null | undefined): string | null {
+  if (typeof code !== 'string') return null;
+  const c = code.trim().toLowerCase();
+  if (/^(sh|sz|bj)\d{6}$/.test(c)) return c;
+  if (/^\d{6}$/.test(c)) return toFullCode(c);
+  return null;
+}
 
 export interface TradeMarkerInput {
   buyDate?: string | null;
@@ -178,12 +194,13 @@ export function findLatestTradeMarkers(
   fullCode: string | null | undefined,
 ): TradeMarkers | null {
   if (!Array.isArray(records) || !fullCode) return null;
-  // fullCode 前两位是交易所前缀（sh/sz/bj），取后 6 位；纯 6 位直接用。
-  const code = /^(sh|sz|bj)\d{6}$/i.test(fullCode) ? fullCode.slice(2) : fullCode;
+  // 【2026-12-28】严格按含交易所前缀的 fullCode 匹配，不剥前缀跨市场比对
+  const target = normalizeFullCode(fullCode);
+  if (!target) return null;
   let latest: MarkersRecordLike | null = null;
   let bestRank = -1;
   for (const r of records) {
-    if (!r || r.code !== code) continue;
+    if (!r || normalizeFullCode(r.code) !== target) continue;
     if (r.trade?.buyPrice == null || !Number.isFinite(r.trade.buyPrice) || r.trade.buyPrice <= 0) continue;
     // 排序键：完整交易(sellDate+sellPrice均有) > 未平仓；同级按记录日 date 取最新。
     const complete = r.trade.sellDate != null && r.trade.sellPrice != null && Number.isFinite(r.trade.sellPrice) && (r.trade.sellPrice ?? 0) > 0

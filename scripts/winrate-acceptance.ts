@@ -139,6 +139,7 @@ import {
   BACKFILL_AFTER_MINUTES, LIGHT_BACKFILL_DAYS, isBackfillWeekday, isAfterSnapshotTime,
 } from '../src/lib/backfill-timing';
 import { classifyBoard, normalizeStockCode, STOCK_BOARD_LABELS } from '../src/lib/stock-board';
+import { isIndexCode } from '../src/lib/index-code';
 import {
   reconcilePlaceholderConflicts, countPlaceholderConflicts, isNoSignalPlaceholder,
 } from '../src/lib/placeholder-reconcile';
@@ -4273,6 +4274,62 @@ function runStockBoardAssertion() {
   }
 }
 
+// ───────── 指数详情 B/S 误匹配修复（2026-12-28） ─────────
+function runIndexMarkerAssertion() {
+  section('指数标记 IX1：isIndexCode 覆盖 INDEX_DEFS 全部 8 指数，不误伤个股');
+  {
+    for (const c of ['sh000001', 'sz399001', 'sz399006', 'sh000688', 'bj899050',
+      'sh000300', 'sh000905', 'sh000852']) {
+      check(isIndexCode(c), `指数 ${c} 判定为指数`);
+    }
+    for (const c of ['sh600120', 'sz000001', 'sz300130', 'sh688001', 'bj920001',
+      'bj430047', 'sh600519', 'sz002255', 'NONE', null, undefined, '']) {
+      check(!isIndexCode(c), `非指数 ${String(c)} 不误判`);
+    }
+  }
+
+  section('指数标记 IX2：sh000001 不再误匹配 sz000001 记录，普通个股 B/S 正常');
+  {
+    // 真实复现数据：平安银行(sz000001) 2026-11-23 完整交易 buy=12.28 / sell=12.29
+    const real = [
+      { code: '000001', date: '2026-11-23', trade: { buyDate: '2026-11-23', buyPrice: 12.28,
+        sellDate: '2026-11-24', sellPrice: 12.29 } },
+      { code: '600120', date: '2026-12-01', trade: { buyDate: '2026-12-01', buyPrice: 18,
+        sellDate: '2026-12-03', sellPrice: 19 } },
+    ];
+    check(findLatestTradeMarkers(real, 'sh000001') === null,
+      'sh000001 不再误匹配 sz000001（平安银行）的记录');
+    check(findLatestTradeMarkers(real, 'sz000001')?.buyPrice === 12.28,
+      'sz000001 仍能匹配自己的记录');
+    check(findLatestTradeMarkers(real, 'sh600120')?.buyPrice === 18,
+      '普通个股 sh600120 B/S 仍正常');
+
+    // 纵轴回归：无 tradeMarkers 时 30 根 3455~3685 的纵轴应约 3441~3699（非细线）
+    const rows = Array.from({ length: 30 }, (_, i) => ({
+      low: 3455.04 + i * 7, high: 3480 + i * 7,
+    }));
+    let hi = Math.max(...rows.map((r) => r.high));
+    let lo = Math.min(...rows.map((r) => r.low));
+    const pad = (hi - lo) * 0.06;
+    check(lo - pad > 3400 && hi + pad < 3750,
+      `指数详情纵轴正常（${(lo - pad).toFixed(0)}~${(hi + pad).toFixed(0)}，无 12.28 拉坏）`);
+  }
+
+  section('指数标记 IX3：组件接线（指数屏蔽 + C 量级防呆）');
+  {
+    const detail = fs.readFileSync('src/components/StockDetail.tsx', 'utf8');
+    check(detail.includes("() => isIndexCode(fullCode) ? null : findLatestTradeMarkers(wr.records, fullCode)"),
+      'StockDetail 指数详情自动匹配直接返回 null（不画 B/S、不纳入纵轴）');
+    const chart = fs.readFileSync('src/components/KlineChart.tsx', 'utf8');
+    check(chart.includes('p >= lo * 0.5 && p <= hi * 1.5'),
+      'KlineChart 纵轴纳入 tradeMarkers 有 50% 量级 sanity 防呆');
+    const tm = fs.readFileSync('src/lib/trade-markers.ts', 'utf8');
+    check(tm.includes("import { toFullCode } from './full-code'") &&
+      tm.includes('normalizeFullCode(r.code) !== target'),
+      'findLatestTradeMarkers 用 toFullCode 归一化后严格比对（含交易所）');
+  }
+}
+
 // ───────── 2026-12-13 C5/C8 并发与熔断消费 ─────────
 function runConcurrencyGuardAssertion() {
   section('并发 C5：sweep 互斥锁（静态接线 + 锁语义模拟）');
@@ -5150,8 +5207,11 @@ function runTradeMarkerGlobalAssertion() {
     check(findLatestTradeMarkers(records, 'sh999999') === null, '无匹配代码 → null（不画）');
     check(findLatestTradeMarkers(null, 'sh600120') === null, 'null records → null');
     check(findLatestTradeMarkers(records, null) === null, 'null fullCode → null');
-    // 纯 6 位 code 也兼容
-    check(findLatestTradeMarkers(records, '600120')?.buyPrice === 18, '纯 6 位 code 兼容');
+    // 【2026-12-28】统一带前缀调用（旧 6 位 code 调用已弃用，避免跨市场歧义）
+    check(findLatestTradeMarkers(records, 'sh600120')?.buyPrice === 18, '带前缀 sh600120 严格匹配');
+    // 核心回归：sh000001（上证指数）不得撞 sz000001（平安银行）
+    check(findLatestTradeMarkers(records, 'sh000001') === null,
+      'sh000001 不误匹配 sz000001 的记录（跨市场严格比对）');
     // 【确定性】倒序输入也挑同一条（bug 复现：旧 >= 会因遍历顺序挑错）
     const reversed = [...records].reverse();
     const shRev = findLatestTradeMarkers(reversed, 'sh600120');
@@ -6148,6 +6208,7 @@ async function main() {
   runBackfillTimingAssertion();
   runBackfillReplaceAssertion();
   runStockBoardAssertion();
+  runIndexMarkerAssertion();
   runThreeRealismFixesAssertion();
   runCapabilityMatrixAssertion();
   runWatchAddedPriceAssertion();

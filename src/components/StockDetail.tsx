@@ -12,6 +12,7 @@ function localDateStr(d = new Date()): string {
 import { marketApi, type EvalResponse } from '@/services/market';
 import { KlineChart, type SubIndicator } from '@/components/KlineChart';
 import { findLatestTradeMarkers, type TradeMarkers } from '@/lib/trade-markers';
+import { isIndexCode } from '@/lib/index-code';
 import { DeepAnalysis } from '@/components/DeepAnalysis';
 import type { Quote, QuoteResponse, MinuteResponse, KlineResponse } from '@/domain/types';
 import type { useWatchList } from '@/hooks/useWatchList';
@@ -259,7 +260,8 @@ export function StockDetail({ fullCode, name, quote, resp, watchList, onToast, n
   // 全局匹配仅在没有外部传参时兜底（自选股/大盘等普通入口、或翻页时被 App 清空后的导航）。
   // 2026-12-08 事故：曾把全局匹配设为优先，导致多记录股票挑错记录（tooltip 显示卖出价配买入文案）。
   const autoTradeMarkers = useMemo(
-    () => findLatestTradeMarkers(wr.records, fullCode),
+    // 【2026-12-28】指数不画个股 B/S 买卖标记，也不纳入 K 线纵轴
+    () => isIndexCode(fullCode) ? null : findLatestTradeMarkers(wr.records, fullCode),
     [wr.records, fullCode],
   );
   const effectiveTradeMarkers = tradeMarkers ?? autoTradeMarkers;
